@@ -1,31 +1,43 @@
 :root {
   color-scheme: light dark;
-  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  /* Match ui/index.html: Segoe UI Variable renders Latin glyphs cleanly while
+     Microsoft YaHei UI handles CJK fallback on Windows 10/11. */
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   font-size: 13px;
   font-synthesis: none;
-  --tray-surface: #fff;
-  --tray-ink: #24272d;
-  --tray-muted: #727782;
-  --tray-line: rgba(32, 36, 45, .09);
-  --tray-hover: rgba(32, 36, 45, .055);
+  --tray-surface: #fbfbfa;
+  --tray-ink: #1f2328;
+  --tray-muted: #6c707a;
+  --tray-border: rgba(32, 36, 45, .13);
+  --tray-line: rgba(32, 36, 45, .08);
+  --tray-hover: rgba(32, 36, 45, .06);
+  --tray-active: rgba(32, 36, 45, .09);
+  --tray-switch-off: rgba(32, 36, 45, .20);
+  --tray-switch-off-hover: rgba(32, 36, 45, .28);
+  --tray-switch-handle: #ffffff;
   --tray-accent: #aa6253;
-  --tray-ok: #4f8a6b;
-  --tray-warn: #9a7420;
-  --tray-error: #b4554a;
-  --tray-shadow: 0 4px 12px -5px #1c1f4055, 0 1px 3px -1px #1c1f4025;
+  --tray-ok: #3d7d5c;
+  --tray-warn: #9a7018;
+  --tray-error: #b84b40;
+  --tray-shadow: 0 4px 12px -4px rgba(24, 28, 40, .24), 0 1px 3px -1px rgba(24, 28, 40, .14);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --tray-surface: #1e1f24;
+    --tray-surface: #1f2025;
     --tray-ink: #ededef;
-    --tray-muted: #a0a3ad;
-    --tray-line: rgba(255, 255, 255, .09);
-    --tray-hover: rgba(255, 255, 255, .07);
+    --tray-muted: #9a9da8;
+    --tray-border: rgba(255, 255, 255, .12);
+    --tray-line: rgba(255, 255, 255, .08);
+    --tray-hover: rgba(255, 255, 255, .075);
+    --tray-active: rgba(255, 255, 255, .11);
+    --tray-switch-off: rgba(255, 255, 255, .20);
+    --tray-switch-off-hover: rgba(255, 255, 255, .28);
+    --tray-switch-handle: #ededef;
     --tray-accent: #e1a18c;
-    --tray-ok: #7fc09b;
-    --tray-warn: #d9b061;
-    --tray-error: #d4897f;
-    --tray-shadow: 0 4px 12px -5px #000c, 0 1px 3px -1px #0007;
+    --tray-ok: #78bd96;
+    --tray-warn: #ddb35e;
+    --tray-error: #dd8278;
+    --tray-shadow: 0 4px 12px -4px rgba(0, 0, 0, .65), 0 1px 3px -1px rgba(0, 0, 0, .42);
   }
 }
 * { box-sizing: border-box; }
@@ -37,28 +49,17 @@ body {
   user-select: none;
   -webkit-user-select: none;
 }
-/* Width follows the content instead of a magic pixel count: the widest single
-   line is the header (name + chip), so the card stops reserving a blank strip
-   between every label and the right edge — the strip that made the toggle on
-   the last row look like a separate column. `max-content` also means the width
-   grows on its own when Windows text scaling grows the text, and it is still
-   measurable while the viewport is narrower, so the bridge can request the
-   bigger window afterwards. The floor keeps a degenerate state (no chip, no
-   labels) from collapsing the card; `tray_layout.rs` and the bridge share it.
-   Neither root nor card stretches to the webview height.
-   The gutters are also click-dead area — a click there lands on the window and
-   neither dismisses the menu nor reaches what is behind it — so they are kept at
-   the shadow's actual reach (4px offset + 6px blur - 5px spread = 5px). Widening
-   them again means shipping the shadow clipped at the window edge. */
-.tray-wrapper { width: max-content; min-width: 200px; padding: 6px; }
+/* Width follows content with a compact floor (236 px) so the header title and
+   right-aligned status chip have breathing room at 100% scale, while still
+   growing naturally when Windows text scaling enlarges the font.
+   The 6 px gutters belong to the window (click-dead area) and match the drop
+   shadow's reach so nothing is clipped at the transparent window edge. */
+.tray-wrapper { width: max-content; min-width: 236px; padding: 6px; }
 .tray-card {
   position: relative;
-  border: 1px solid var(--tray-line);
-  border-radius: 12px;
-  /* 12px side padding is the breath the content-fitted width cannot supply on
-     its own: the header's name and chip otherwise sit flush against the edge,
-     which reads as cramped even though nothing is clipped. */
-  padding: 8px 12px;
+  border: 1px solid var(--tray-border);
+  border-radius: 10px;
+  padding: 6px;
   background: var(--tray-surface);
   box-shadow: var(--tray-shadow);
   max-height: var(--tray-card-max-height, none);
@@ -70,72 +71,103 @@ body {
 }
 /* No shrinking: this is also the independently measurable natural-height box. */
 .tray-content { display: flow-root; }
-/* Wraps the chip onto its own line instead of squeezing the title: at large
-   Windows text scaling the name must stay whole, and the state must stay
-   visible. The title never shrinks, so ellipsis is only a last resort. */
+/* Two-line compact header: the 20 px logo is centered on the same 23 px axis
+   as the 16 px menu icons below (7 px left padding + 10 px half-logo = 17 px
+   inside the card, matching row 1 px border + 8 px padding + 8 px half-icon),
+   and gap: 8 px aligns the title text with every menu label. */
 .tray-head {
-  display: flex; align-items: center; flex-wrap: wrap;
-  gap: 4px 8px; padding: 3px 8px 2px;
+  display: flex; align-items: center;
+  gap: 8px; padding: 5px 8px 6px 7px;
 }
-.tray-head img { flex: none; }
-.head-text { flex: 0 0 auto; min-width: 0; max-width: 100%; }
+.head-logo { flex: none; display: block; }
+.head-meta { flex: 1 1 auto; min-width: 0; }
+.head-top {
+  display: flex; align-items: center; flex-wrap: wrap;
+  gap: 4px 12px;
+}
 .tray-head h1 {
-  margin: 0; font-size: 1.05rem; font-weight: 650; letter-spacing: -.2px; line-height: 1.25;
+  margin: 0; font-size: 1rem; font-weight: 650; letter-spacing: -.15px; line-height: 1.25;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* Version and state share one chip: green text while the backend answers, grey
-   when it does not, warn on a process that lives but stopped replying. The dot
-   repeats the colour in shape, so the state never depends on hue alone. */
-.status-chip {
-  display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: auto;
-  padding: 1px 7px; border-radius: 99px;
-  background: color-mix(in srgb, var(--tray-ink) 8%, transparent);
-  color: var(--tray-muted); font-size: .75rem; font-weight: 550;
-  letter-spacing: .1px; line-height: 1.4; white-space: nowrap;
+.head-sub {
+  margin: 2px 0 0; color: var(--tray-muted);
+  font-size: .85rem; line-height: 1.3; white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.status-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+/* Dedicated status chip: explicit status text plus a dot, never overloading
+   colour onto a version number. */
+.status-chip {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: auto;
+  padding: 2px 7px; border-radius: 99px;
+  background: color-mix(in srgb, var(--tray-ink) 7%, transparent);
+  color: var(--tray-muted); font-size: .82rem; font-weight: 550;
+  letter-spacing: .1px; line-height: 1.25; white-space: nowrap;
+}
+.status-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; flex: none; }
 .status-chip[data-status="running"] {
   color: var(--tray-ok); background: color-mix(in srgb, var(--tray-ok) 12%, transparent);
 }
 .status-chip[data-status="unresponsive"] {
   color: var(--tray-warn); background: color-mix(in srgb, var(--tray-warn) 14%, transparent);
 }
-/* Starting is not a state the user can act on: a hollow dot says "in between"
-   without borrowing the green that means "answering". */
+.status-chip[data-status="stopped"] {
+  color: var(--tray-error); background: color-mix(in srgb, var(--tray-error) 12%, transparent);
+}
+/* Starting is an intermediate state: a hollow dot says "in progress" without
+   borrowing the green that means "answering". */
 .status-chip[data-status="starting"] .status-dot {
   background: transparent; box-shadow: inset 0 0 0 1.5px currentColor;
 }
-.tray-wrapper .p-divider { margin: 2px 6px; width: auto; min-height: 1px; }
+.tray-wrapper .p-divider { margin: 4px 6px; width: auto; min-height: 1px; }
 .tray-wrapper .p-divider::before { border-color: var(--tray-line); }
 .tray-wrapper .tray-action, .startup-row {
-  display: flex; align-items: center; justify-content: flex-start; gap: 11px;
+  display: flex; align-items: center; justify-content: flex-start; gap: 10px;
   /* PrimeVue hover/active add a 1px border. Reserve it in every state so
      pointer movement cannot grow a row and trigger a native resize. */
-  width: 100%; margin: 0; padding: 5px 8px; border: 1px solid transparent; border-radius: 8px;
+  width: 100%; margin: 0; padding: 6px 8px; border: 1px solid transparent; border-radius: 6px;
   background: transparent; color: var(--tray-ink); font: inherit;
   font-weight: 400; line-height: 1.35; text-align: left; text-decoration: none;
+  transition: background-color 80ms ease, color 80ms ease;
 }
 .tray-wrapper .tray-action { cursor: pointer; box-shadow: none; }
 .tray-action svg, .startup-row > svg { width: 16px; height: 16px; flex: none; color: var(--tray-muted); }
-.action-label { flex: 1; min-width: 0; cursor: inherit; }
+.action-label { flex: 1; min-width: 0; cursor: inherit; white-space: nowrap; }
 .tray-wrapper .tray-action:not(:disabled):hover, .startup-row:not(.startup-unknown):hover { background: var(--tray-hover); }
+.tray-wrapper .tray-action:not(:disabled):active { background: var(--tray-active); }
 .tray-wrapper .tray-action:focus-visible, .startup-row:has(input:focus-visible) {
   background: var(--tray-hover); outline: 1px solid var(--tray-accent); outline-offset: -1px;
 }
 .tray-wrapper .tray-action:disabled { opacity: .42; cursor: default; }
-.tray-wrapper .tray-quit:not(:disabled):hover { background: color-mix(in srgb, var(--tray-error) 12%, transparent); color: var(--tray-error); }
-.tray-wrapper .tray-quit:hover svg { color: inherit; }
+.tray-wrapper .tray-quit:not(:disabled):hover {
+  background: color-mix(in srgb, var(--tray-error) 12%, transparent); color: var(--tray-error);
+}
+.tray-wrapper .tray-quit:not(:disabled):active {
+  background: color-mix(in srgb, var(--tray-error) 18%, transparent); color: var(--tray-error);
+}
+.tray-wrapper .tray-quit:hover svg, .tray-wrapper .tray-quit:active svg { color: inherit; }
 .startup-row { cursor: pointer; }
 .startup-row.startup-unknown, .startup-row.startup-pending { cursor: default; }
 .startup-row .p-toggleswitch {
   flex: none;
-  --p-toggleswitch-width: 2.3rem;
-  --p-toggleswitch-height: 1.35rem;
-  --p-toggleswitch-handle-size: .95rem;
-  --p-toggleswitch-gap: .2rem;
+  /* Clamp switch geometry so large Windows text scaling does not blow up the
+     pill into an oversized block while keeping it crisp at 100% scale. */
+  --p-toggleswitch-width: clamp(30px, 2.3rem, 38px);
+  --p-toggleswitch-height: clamp(16px, 1.25rem, 20px);
+  --p-toggleswitch-handle-size: clamp(12px, .92rem, 16px);
+  --p-toggleswitch-gap: 2px;
+  --p-toggleswitch-background: var(--tray-switch-off);
+  --p-toggleswitch-hover-background: var(--tray-switch-off-hover);
+  --p-toggleswitch-border-color: transparent;
+  --p-toggleswitch-hover-border-color: transparent;
   --p-toggleswitch-checked-background: var(--tray-ok);
   --p-toggleswitch-checked-hover-background: var(--tray-ok);
+  --p-toggleswitch-checked-border-color: transparent;
+  --p-toggleswitch-checked-hover-border-color: transparent;
+  --p-toggleswitch-handle-background: var(--tray-switch-handle);
+  --p-toggleswitch-handle-hover-background: var(--tray-switch-handle);
+  --p-toggleswitch-handle-checked-background: #ffffff;
+  --p-toggleswitch-handle-checked-hover-background: #ffffff;
+  --p-toggleswitch-shadow: none;
 }
 /* Keep PrimeVue's real input/slider/handle. Unknown is centered and marked,
    rather than visually presenting an unverified state as 'off'. */

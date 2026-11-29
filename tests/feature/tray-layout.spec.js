@@ -89,8 +89,8 @@ test('content-fit menu has no overflow, blank footer, underlined labels or CSP e
   });
   expect(geometry.contentHeight).toBeLessThanOrEqual(geometry.cardHeight + 1);
   expect(geometry.contentWidth).toBeLessThanOrEqual(geometry.cardWidth + 1);
-  expect(geometry.bottomGap).toBeGreaterThanOrEqual(7);
-  expect(geometry.bottomGap).toBeLessThanOrEqual(12);
+  expect(geometry.bottomGap).toBeGreaterThanOrEqual(6);
+  expect(geometry.bottomGap).toBeLessThanOrEqual(10);
   expect(geometry.wrapperHeight).toBeLessThanOrEqual(geometry.viewportHeight);
   expect(geometry.viewportHeight - geometry.wrapperHeight).toBeLessThan(1.1);
   // The window hugs the measured content; the measurement is rounded up, so
@@ -105,7 +105,9 @@ test('content-fit menu has no overflow, blank footer, underlined labels or CSP e
   expect(errors).toEqual([]);
   await expect(page.getByRole('switch', { name: '开机自启' })).not.toBeChecked();
   await expect(page.getByText('缩放', { exact: true })).toHaveCount(0);
+  await expect(page.locator('#status-text')).toHaveText('运行中');
   await expect(page.locator('#version')).toHaveText('v0.15.0');
+  await expect(page.locator('#uptime')).toHaveCount(0);
   await expect(page.locator('#autostart-status')).toHaveCSS('clip-path', 'inset(50%)');
   await page.screenshot({ path: info.outputPath('tray.png'), omitBackground: true });
   await info.attach('measured-size', { body: `${natural}\n${JSON.stringify(geometry)}`, contentType: 'text/plain' });

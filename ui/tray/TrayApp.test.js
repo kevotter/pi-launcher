@@ -73,12 +73,16 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
     await state({ enabled: true, error: null });
     expect(input().checked).toBe(true);
     expect(input().getAttribute('aria-checked')).toBe('true');
-    // The address row is gone; version and state share one chip in the header.
+    // The address row is gone; status stays explicit in the chip while version
+    // lives on the quiet sub-line beneath the title.
     expect(root.querySelector('#endpoint')).toBeNull();
     expect(q('#version').textContent).toBe('v1.2.3');
-    expect(q('#version').parentElement.id).toBe('status');
+    expect(q('#version').closest('.head-sub')).not.toBeNull();
     expect(q('#status').getAttribute('data-status')).toBe('running');
     expect(q('#status-text').textContent).toBe('运行中');
+    expect(q('#status-text').parentElement.id).toBe('status');
+    // Quit is isolated in its own bottom group below a divider.
+    expect(q('#action-quit').previousElementSibling.classList.contains('p-divider')).toBe(true);
   });
 
   it('shows the header version only when native state reports one', async () => {
@@ -177,9 +181,10 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
     await state({ enabled: false }, { startedAt: Date.now() - 7_995_000 });
     expect(q('#status-text').textContent).toBe('运行中');
     expect(q('#status').getAttribute('data-status')).toBe('running');
-    // Uptime is a tooltip, not a second header line.
+    // Version lives on the second header line; uptime stays in the tooltip only.
     expect(q('#status').title).toContain('本地服务已就绪 · 已运行 2 小时 13 分');
-    expect(root.querySelector('.tray-head p')).toBeNull();
+    expect(root.querySelector('#uptime')).toBeNull();
+    expect(q('#version').textContent).toBe('v1.2.3');
     expect(q('#action-restart').disabled).toBe(false);
 
     await state({ enabled: false }, { healthy: false });

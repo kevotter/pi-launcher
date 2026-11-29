@@ -38,8 +38,9 @@ const status = computed(() => ({
   unresponsive: { text: '无响应', hint: '本地服务进程仍在，但没有响应' },
   stopped: { text: '已停止', hint: '本地服务未在运行' },
 }[phase.value]));
-// Uptime lives in the chip tooltip: the header carries no second line, and
-// "运行中" plus "本地服务已就绪" would only repeat each other.
+// Version lives on a quiet second line beneath the title so the status chip
+// can speak for itself without overloading colour onto a build tag; uptime
+// stays in the hover tooltip only.
 const uptime = computed(() => {
   if (phase.value !== 'running' && phase.value !== 'unresponsive') return '';
   const value = formatUptime(state.value.startedAt, now.value);
@@ -52,8 +53,6 @@ const version = computed(() => {
   const value = state.value.version;
   return typeof value === 'string' && value ? value : '';
 });
-// Version and state share one chip: the build number is the only text in it, so
-// its colour carries the state and the tooltip spells both out.
 const statusTitle = computed(() => [
   version.value ? `当前版本 v${version.value}` : '',
   status.value.hint,
@@ -68,13 +67,15 @@ const maxHeightStyle = computed(() => {
   return typeof height === 'number' && Number.isFinite(height) && height > SHADOW_GUTTER * 2
     ? { '--tray-card-max-height': `${height - SHADOW_GUTTER * 2}px` } : {};
 });
-const groups = [
-  [{ action: 'show', label: '显示主窗口' },
-    { action: 'browser', label: '在浏览器中打开', needsReady: true },
-    { action: 'copy', label: '复制 Web 地址', needsReady: true },
-    { action: 'restart', label: '重启本地服务', restart: true }],
-  // Config and launcher.log share the state directory, so one entry covers both.
-  [{ action: 'config-dir', label: '打开配置目录' }],
+const accessGroup = [
+  { action: 'show', label: '显示主窗口' },
+  { action: 'browser', label: '在浏览器中打开', needsReady: true },
+  { action: 'copy', label: '复制 Web 地址', needsReady: true },
+];
+// Config and launcher.log share the state directory, so one entry covers both.
+const serviceGroup = [
+  { action: 'restart', label: '重启本地服务', restart: true },
+  { action: 'config-dir', label: '打开配置目录' },
 ];
 const bridge = createTrayBridge({
   onState(value) {
@@ -135,29 +136,35 @@ onBeforeUnmount(() => {
   <main ref="wrapper" class="tray-wrapper" :style="maxHeightStyle" aria-label="Pi Launcher 菜单">
     <section ref="card" class="tray-card">
       <div ref="content" class="tray-content">
-        <header class="tray-head">
-          <img :src="iconUrl" alt="" width="20" height="20">
-          <div class="head-text">
-            <h1>Pi Launcher</h1>
+        <header class="tray-head" :title="statusTitle">
+          <img class="head-logo" :src="iconUrl" alt="" width="20" height="20">
+          <div class="head-meta">
+            <div class="head-top">
+              <h1>Pi Launcher</h1>
+              <span id="status" class="status-chip" :data-status="phase" :title="statusTitle">
+                <span class="status-dot" aria-hidden="true" />
+                <span id="status-text" role="status" aria-live="polite" aria-atomic="true">{{ status.text }}</span>
+              </span>
+            </div>
+            <p v-if="version" id="version" class="head-sub">v{{ version }}</p>
           </div>
-          <span id="status" class="status-chip" :data-status="phase" :title="statusTitle">
-            <span class="status-dot" aria-hidden="true" />
-            <span v-if="version" id="version">v{{ version }}</span>
-          </span>
-          <span id="status-text" class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ status.text }}</span>
         </header>
 
-        <template v-for="(group, index) in groups" :key="index">
-          <Divider />
-          <Button v-for="item in group" :id="`action-${item.action}`" :key="item.action"
-            class="tray-action" :data-action="item.action" text
-            :disabled="item.needsReady ? !state.ready : (item.restart ? restartDisabled : false)"
-            @click="bridge.send(item.action)">
-            <TrayIcon :name="item.action" /><span class="action-label">{{ item.label }}</span>
-          </Button>
-        </template>
+        <Divider />
+        <Button v-for="item in accessGroup" :id="`action-${item.action}`" :key="item.action"
+          class="tray-action" :data-action="item.action" text
+          :disabled="item.needsReady ? !state.ready : false"
+          @click="bridge.send(item.action)">
+          <TrayIcon :name="item.action" /><span class="action-label">{{ item.label }}</span>
+        </Button>
 
         <Divider />
+        <Button v-for="item in serviceGroup" :id="`action-${item.action}`" :key="item.action"
+          class="tray-action" :data-action="item.action" text
+          :disabled="item.restart ? restartDisabled : false"
+          @click="bridge.send(item.action)">
+          <TrayIcon :name="item.action" /><span class="action-label">{{ item.label }}</span>
+        </Button>
         <div class="startup-row" :class="{ 'startup-unknown': !known, 'startup-pending': pending }"
           :title="startupTitle" @click.capture="startupClick" @keydown="startupEnter">
           <TrayIcon name="autostart" />
@@ -169,6 +176,8 @@ onBeforeUnmount(() => {
           </ToggleSwitch>
         </div>
         <span id="autostart-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ error }}</span>
+
+        <Divider />
         <Button id="action-quit" class="tray-action tray-quit" data-action="quit" text @click="bridge.send('quit')">
           <TrayIcon name="quit" /><span class="action-label">退出</span>
         </Button>

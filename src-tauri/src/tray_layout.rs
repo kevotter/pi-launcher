@@ -3,7 +3,7 @@
 // Only a first-paint guess: the tray page reports its real content width and
 // the window is resized to it, so this only has to be close enough to keep the
 // initial frame from showing a wide transparent strip.
-pub(crate) const DEFAULT_WIDTH: u32 = 224;
+pub(crate) const DEFAULT_WIDTH: u32 = 248;
 // The content floor, not a design width: the card is as wide as its widest
 // single line, so this only keeps a degenerate (label-less) page readable.
 pub(crate) const MIN_WIDTH: u32 = 200;
