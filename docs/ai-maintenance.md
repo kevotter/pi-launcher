@@ -113,6 +113,9 @@ npm run backend:verify -- release/backend-next
 
 脚本在临时 worktree 安装依赖、运行指定范围测试、typecheck、lint、Next 生产构建，输出完整运行目录和清单。
 `windows-core` 只是选定核心测试，不是 fork 全量认证。构建命令支持 `--test-scope full`。
+确需重新打包上游已测过的 commit 时可用 `--test-scope none`：跳过测试、typecheck、lint，
+清单里如实写 `tests: "none"`、`typecheck/lint: false`；`verify-backend` 不拦这种产物，
+所以发布前要自己看清清单，别把跳过测试的包当认证版本。
 Next 构建与测试使用隔离 Pi 数据/构建 profile，不碰真实凭据/会话；安装依赖使用终端代理，不关闭 TLS。
 目的目录必须全新，跨盘交付会暂存；交付失败保留完整产物和部分输出供人工核对，不自动删除恢复材料。
 旧 `backend:check` 已移除；`backend:verify` 必须显式传入有 `source-release.json` 的构建产物，
