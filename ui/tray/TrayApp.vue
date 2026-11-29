@@ -32,20 +32,19 @@ const phase = computed(() => {
   if (state.value.ready) return state.value.healthy === false ? 'unresponsive' : 'running';
   return 'stopped';
 });
-const badge = computed(() => ({
+const status = computed(() => ({
   starting: { text: '启动中', hint: '正在启动本地服务' },
   running: { text: '运行中', hint: '本地服务已就绪' },
   unresponsive: { text: '无响应', hint: '本地服务进程仍在，但没有响应' },
   stopped: { text: '已停止', hint: '本地服务未在运行' },
 }[phase.value]));
-// Uptime lives in the badge tooltip: the header carries no second line, and
+// Uptime lives in the chip tooltip: the header carries no second line, and
 // "运行中" plus "本地服务已就绪" would only repeat each other.
 const uptime = computed(() => {
   if (phase.value !== 'running' && phase.value !== 'unresponsive') return '';
   const value = formatUptime(state.value.startedAt, now.value);
   return value ? `已运行 ${value}` : '';
 });
-const badgeTitle = computed(() => [badge.value.hint, uptime.value].filter(Boolean).join(' · '));
 // Native state is the only source: the popover has no build-time version of its
 // own, so a push that never arrives leaves the header without a version rather
 // than showing one that could disagree with the running executable.
@@ -53,6 +52,13 @@ const version = computed(() => {
   const value = state.value.version;
   return typeof value === 'string' && value ? value : '';
 });
+// Version and state share one chip: the build number is the only text in it, so
+// its colour carries the state and the tooltip spells both out.
+const statusTitle = computed(() => [
+  version.value ? `当前版本 v${version.value}` : '',
+  status.value.hint,
+  uptime.value,
+].filter(Boolean).join(' · '));
 const restartDisabled = computed(() => state.value.starting === true || state.value.canRestart === false);
 // Must match `.tray-wrapper` padding in tray.css: the gutters belong to the
 // window, so the card has to give up both sides of the work area Rust handed us.
@@ -67,8 +73,8 @@ const groups = [
     { action: 'browser', label: '在浏览器中打开', needsReady: true },
     { action: 'copy', label: '复制 Web 地址', needsReady: true },
     { action: 'restart', label: '重启本地服务', restart: true }],
-  [{ action: 'config-dir', label: '打开配置目录' },
-    { action: 'log-dir', label: '打开日志目录' }],
+  // Config and launcher.log share the state directory, so one entry covers both.
+  [{ action: 'config-dir', label: '打开配置目录' }],
 ];
 const bridge = createTrayBridge({
   onState(value) {
@@ -134,14 +140,11 @@ onBeforeUnmount(() => {
           <div class="head-text">
             <h1>Pi Launcher</h1>
           </div>
-          <span v-if="version" class="version-slot">
-            <span id="version" class="tray-version" :title="`当前版本 v${version}`">v{{ version }}</span>
-          </span>
-          <span id="badge" class="status-tag" :data-status="phase" :title="badgeTitle"
-            role="status" aria-live="polite">
+          <span id="status" class="status-chip" :data-status="phase" :title="statusTitle">
             <span class="status-dot" aria-hidden="true" />
-            <span id="badge-text">{{ badge.text }}</span>
+            <span v-if="version" id="version">v{{ version }}</span>
           </span>
+          <span id="status-text" class="sr-only" role="status" aria-live="polite" aria-atomic="true">{{ status.text }}</span>
         </header>
 
         <template v-for="(group, index) in groups" :key="index">

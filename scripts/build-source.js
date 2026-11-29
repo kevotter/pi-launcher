@@ -52,14 +52,14 @@ async function main() {
   const args = process.argv.slice(2)
   function option(name, fallback) { const i = args.indexOf(name); return i < 0 ? fallback : args[i + 1] }
   if (args.some((value, index) => index % 2 === 0 && !["--source", "--commit", "--output", "--test-scope", "--repository"].includes(value)) || args.length % 2) {
-    throw new Error("Usage: node scripts/build-source.js [--source PATH] [--commit SHA] [--output PATH] [--test-scope full|windows-core] [--repository URL]")
+    throw new Error("Usage: node scripts/build-source.js [--source PATH] [--commit SHA] [--output PATH] [--test-scope full|windows-core|none] [--repository URL]")
   }
   const project = path.resolve(__dirname, "..")
   const source = path.resolve(option("--source", path.resolve(project, defaults.source)))
   const output = path.resolve(option("--output", path.resolve(project, defaults.output)))
   const scope = option("--test-scope", defaults.testScope)
   const repository = normalizeRepository(option("--repository", defaults.repository))
-  if (!["full", "windows-core"].includes(scope)) throw new Error("Unknown test scope")
+  if (!["full", "windows-core", "none"].includes(scope)) throw new Error("Unknown test scope")
   const env = serverEnvironment()
   if (fs.existsSync(output)) throw new Error(`Output already exists. Stop its backend and move the old directory first, or choose a new --output path: ${output}`)
   const runtime = resolveRuntime(env) // npm is required only for this explicit build.
@@ -90,15 +90,20 @@ async function main() {
     fs.writeFileSync(path.join(checkout, "package.json"), JSON.stringify({ ...pkg, allowScripts }, null, 2), "utf8")
     run(runtime.node, [npm, "ci", "--no-audit", "--no-fund"], checkout, env)
     fs.writeFileSync(path.join(checkout, "package.json"), originalPackage, "utf8")
-    const tests = scope === "full" ? ["app/**/*.test.mjs", "components/**/*.test.mjs", "hooks/**/*.test.mjs", "lib/**/*.test.mjs", "public/**/*.test.mjs"] : [
-      "lib/tool-presets.test.mjs", "lib/local-tool-modes.test.mjs", "lib/rpc-manager-tool-exposure.test.mjs", "lib/rpc-manager-tool-exposure.integration.test.mjs",
-      "hooks/tool-preset.test.mjs", "hooks/new-session-switch.test.mjs", "hooks/model-thinking-defaults.test.mjs",
-      "lib/session-tool-selection.test.mjs", "lib/session-view-prefetch.test.mjs", "lib/thinking-controls.test.mjs",
-      "lib/thinking-requests.test.mjs", "components/ChatInput.test.mjs", "components/ChatInput.thinking.test.mjs", "components/AppShell.title.test.mjs",
-    ]
-    run(runtime.node, ["--import", pathToFileURL(path.join(__dirname, "windows-test-imports.mjs")).href, "--experimental-strip-types", "--test", "--test-concurrency=4", "--test-timeout=120000", ...tests], checkout, checkEnv)
-    run(runtime.node, [path.join(checkout, "node_modules/typescript/bin/tsc"), "--noEmit"], checkout, checkEnv)
-    run(runtime.node, [npm, "run", "lint"], checkout, checkEnv)
+    // "none" builds and packages the commit as-is: the source is already tested
+    // upstream, so this is the short deployment path. Tests/typecheck/lint never
+    // gate the artifact in that mode and the manifest records them as skipped.
+    if (scope !== "none") {
+      const tests = scope === "full" ? ["app/**/*.test.mjs", "components/**/*.test.mjs", "hooks/**/*.test.mjs", "lib/**/*.test.mjs", "public/**/*.test.mjs"] : [
+        "lib/tool-presets.test.mjs", "lib/local-tool-modes.test.mjs", "lib/rpc-manager-tool-exposure.test.mjs", "lib/rpc-manager-tool-exposure.integration.test.mjs",
+        "hooks/tool-preset.test.mjs", "hooks/new-session-switch.test.mjs", "hooks/model-thinking-defaults.test.mjs",
+        "lib/session-tool-selection.test.mjs", "lib/session-view-prefetch.test.mjs", "lib/thinking-controls.test.mjs",
+        "lib/thinking-requests.test.mjs", "components/ChatInput.test.mjs", "components/ChatInput.thinking.test.mjs", "components/AppShell.title.test.mjs",
+      ]
+      run(runtime.node, ["--import", pathToFileURL(path.join(__dirname, "windows-test-imports.mjs")).href, "--experimental-strip-types", "--test", "--test-concurrency=4", "--test-timeout=120000", ...tests], checkout, checkEnv)
+      run(runtime.node, [path.join(checkout, "node_modules/typescript/bin/tsc"), "--noEmit"], checkout, checkEnv)
+      run(runtime.node, [npm, "run", "lint"], checkout, checkEnv)
+    }
     // Windows tracing was observed escaping into the real user profile and failing
     // on protected files. An isolated build-only profile prevents that traversal.
     // Runtime processes still inherit the user's actual profile and configuration.
@@ -143,7 +148,7 @@ async function main() {
     const manifest = { schema: 1, repository, branch, commit, version: pkg.version,
       platform: process.platform, arch: process.arch, node: process.version, builtAt: new Date().toISOString(),
       id: `${commit}-${sha256(JSON.stringify(files)).slice(0, 16)}`, files,
-      validation: { tests: scope, fullSuiteCertified: scope === "full", typecheck: true, lint: true, build: true, artifactVersionCheck: true } }
+      validation: { tests: scope, fullSuiteCertified: scope === "full", typecheck: scope !== "none", lint: scope !== "none", build: true, artifactVersionCheck: true } }
     fs.writeFileSync(path.join(artifact, "source-release.json"), JSON.stringify(manifest, null, 2), "utf8")
     readRelease(artifact, "full", repository)
     artifactComplete = true

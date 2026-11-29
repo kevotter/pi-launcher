@@ -93,7 +93,12 @@ test('content-fit menu has no overflow, blank footer, underlined labels or CSP e
   expect(geometry.bottomGap).toBeLessThanOrEqual(12);
   expect(geometry.wrapperHeight).toBeLessThanOrEqual(geometry.viewportHeight);
   expect(geometry.viewportHeight - geometry.wrapperHeight).toBeLessThan(1.1);
-  expect(geometry.wrapperWidth).toBe(geometry.viewportWidth);
+  // The window hugs the measured content; the measurement is rounded up, so
+  // compare with a sub-pixel tolerance rather than demanding equal numbers.
+  expect(Math.abs(geometry.viewportWidth - geometry.wrapperWidth)).toBeLessThanOrEqual(1);
+  // A menu wider than it is tall is the "squat" regression: the card must stay
+  // vertical now that its width follows the content instead of a fixed 256.
+  expect(geometry.wrapperHeight).toBeGreaterThan(geometry.wrapperWidth);
   expect(geometry.decorations.every(value => value === 'none')).toBe(true);
   expect(geometry.resizes).toBeLessThan(8);
   expect(geometry.csp).toEqual([]);
@@ -114,7 +119,7 @@ test('hover, focus and pointer movement never change menu geometry or request na
     sizes: window.__trayActions.filter(value => value.startsWith('resize-')),
   }));
   const before = await snapshot();
-  for (const selector of ['#action-show', '#action-browser', '#action-copy', '#action-restart', '#action-config-dir', '#action-log-dir', '.startup-row', '#action-quit']) {
+  for (const selector of ['#action-show', '#action-browser', '#action-copy', '#action-restart', '#action-config-dir', '.startup-row', '#action-quit']) {
     await page.locator(selector).hover();
     await page.evaluate(() => window.__measureTray());
     expect(await snapshot(), `hover ${selector}`).toEqual(before);
@@ -128,14 +133,16 @@ test('hover, focus and pointer movement never change menu geometry or request na
   expect(await snapshot(), 'pointer outside').toEqual(before);
 });
 
+// 240, not 280: the trimmed menu now fits inside its former small-work-area
+// height, and a case that no longer overflows proves nothing about scrolling.
 test('small work areas scroll only the card and keep Quit reachable', async ({ page }, info) => {
-  await openTray(page, info.project.name, 280);
+  await openTray(page, info.project.name, 240);
   const card = page.locator('.tray-card');
   expect(await card.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
-  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(280);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThanOrEqual(240);
   await page.getByRole('button', { name: '退出', exact: true }).scrollIntoViewIfNeeded();
   const rect = await page.getByRole('button', { name: '退出', exact: true }).boundingBox();
-  expect(rect.y + rect.height).toBeLessThanOrEqual(280);
+  expect(rect.y + rect.height).toBeLessThanOrEqual(240);
   await page.getByRole('button', { name: '退出', exact: true }).click();
   await expect.poll(() => page.evaluate(() => window.__trayActions.includes('quit'))).toBe(true);
 });

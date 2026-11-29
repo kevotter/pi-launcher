@@ -37,20 +37,28 @@ body {
   user-select: none;
   -webkit-user-select: none;
 }
-/* Fixed intrinsic width; neither root nor card stretches to the webview height.
-   280px is the lower bound both the bridge and `tray_layout.rs` enforce, so the
-   shadow gutters may not grow: a narrower wrapper would be quietly clamped back
-   to 280 and leave dead space inside the window.
+/* Width follows the content instead of a magic pixel count: the widest single
+   line is the header (name + chip), so the card stops reserving a blank strip
+   between every label and the right edge — the strip that made the toggle on
+   the last row look like a separate column. `max-content` also means the width
+   grows on its own when Windows text scaling grows the text, and it is still
+   measurable while the viewport is narrower, so the bridge can request the
+   bigger window afterwards. The floor keeps a degenerate state (no chip, no
+   labels) from collapsing the card; `tray_layout.rs` and the bridge share it.
+   Neither root nor card stretches to the webview height.
    The gutters are also click-dead area — a click there lands on the window and
    neither dismisses the menu nor reaches what is behind it — so they are kept at
    the shadow's actual reach (4px offset + 6px blur - 5px spread = 5px). Widening
    them again means shipping the shadow clipped at the window edge. */
-.tray-wrapper { width: 280px; padding: 6px; }
+.tray-wrapper { width: max-content; min-width: 200px; padding: 6px; }
 .tray-card {
   position: relative;
   border: 1px solid var(--tray-line);
   border-radius: 12px;
-  padding: 8px;
+  /* 12px side padding is the breath the content-fitted width cannot supply on
+     its own: the header's name and chip otherwise sit flush against the edge,
+     which reads as cramped even though nothing is clipped. */
+  padding: 8px 12px;
   background: var(--tray-surface);
   box-shadow: var(--tray-shadow);
   max-height: var(--tray-card-max-height, none);
@@ -62,12 +70,12 @@ body {
 }
 /* No shrinking: this is also the independently measurable natural-height box. */
 .tray-content { display: flow-root; }
-/* Wraps the badge onto its own line instead of squeezing the title: at large
-   Windows text scaling the name must stay whole, and the status must stay
+/* Wraps the chip onto its own line instead of squeezing the title: at large
+   Windows text scaling the name must stay whole, and the state must stay
    visible. The title never shrinks, so ellipsis is only a last resort. */
 .tray-head {
   display: flex; align-items: center; flex-wrap: wrap;
-  gap: 4px 8px; padding: 6px 8px 5px;
+  gap: 4px 8px; padding: 3px 8px 2px;
 }
 .tray-head img { flex: none; }
 .head-text { flex: 0 0 auto; min-width: 0; max-width: 100%; }
@@ -75,36 +83,36 @@ body {
   margin: 0; font-size: 1.05rem; font-weight: 650; letter-spacing: -.2px; line-height: 1.25;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* The running build, centred in the gap between the name and the badge. The
-   slot claims whatever room is left, so the pill sits in the middle of that gap
-   instead of hugging the title, and the badge keeps its right edge. */
-.version-slot { flex: 1 1 auto; min-width: 0; text-align: center; }
-/* A quiet pill: a 9% ink wash, smaller and greyer than the status badge, so the
-   build number reads as metadata rather than a second state. No border and a
-   line-height under the title's keeps the header at one row. */
-.tray-version {
-  display: inline-block; max-width: 100%; padding: 1px 7px; border-radius: 99px;
-  background: color-mix(in srgb, var(--tray-ink) 9%, transparent);
-  color: var(--tray-muted); font-size: .75rem; font-weight: 500;
+/* Version and state share one chip: green text while the backend answers, grey
+   when it does not, warn on a process that lives but stopped replying. The dot
+   repeats the colour in shape, so the state never depends on hue alone. */
+.status-chip {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: auto;
+  padding: 1px 7px; border-radius: 99px;
+  background: color-mix(in srgb, var(--tray-ink) 8%, transparent);
+  color: var(--tray-muted); font-size: .75rem; font-weight: 550;
   letter-spacing: .1px; line-height: 1.4; white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
-.status-tag {
-  display: inline-flex; align-items: center; gap: 5px; flex: none; margin-left: auto;
-  padding: 3px 7px; border-radius: 99px; background: var(--tray-hover);
-  color: var(--tray-muted); font-size: .8rem; font-weight: 550; line-height: 1.2; white-space: nowrap;
+.status-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.status-chip[data-status="running"] {
+  color: var(--tray-ok); background: color-mix(in srgb, var(--tray-ok) 12%, transparent);
 }
-.status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.status-tag[data-status="running"] { color: var(--tray-ok); background: color-mix(in srgb, var(--tray-ok) 12%, transparent); }
-.status-tag[data-status="unresponsive"] { color: var(--tray-warn); background: color-mix(in srgb, var(--tray-warn) 14%, transparent); }
-.status-tag[data-status="stopped"] { color: var(--tray-error); background: color-mix(in srgb, var(--tray-error) 12%, transparent); }
-.tray-wrapper .p-divider { margin: 3px 8px; width: auto; min-height: 1px; }
+.status-chip[data-status="unresponsive"] {
+  color: var(--tray-warn); background: color-mix(in srgb, var(--tray-warn) 14%, transparent);
+}
+/* Starting is not a state the user can act on: a hollow dot says "in between"
+   without borrowing the green that means "answering". */
+.status-chip[data-status="starting"] .status-dot {
+  background: transparent; box-shadow: inset 0 0 0 1.5px currentColor;
+}
+.tray-wrapper .p-divider { margin: 2px 6px; width: auto; min-height: 1px; }
 .tray-wrapper .p-divider::before { border-color: var(--tray-line); }
 .tray-wrapper .tray-action, .startup-row {
   display: flex; align-items: center; justify-content: flex-start; gap: 11px;
   /* PrimeVue hover/active add a 1px border. Reserve it in every state so
      pointer movement cannot grow a row and trigger a native resize. */
-  width: 100%; margin: 0; padding: 6px 8px; border: 1px solid transparent; border-radius: 8px;
+  width: 100%; margin: 0; padding: 5px 8px; border: 1px solid transparent; border-radius: 8px;
   background: transparent; color: var(--tray-ink); font: inherit;
   font-weight: 400; line-height: 1.35; text-align: left; text-decoration: none;
 }

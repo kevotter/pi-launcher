@@ -955,7 +955,8 @@ fn handle_tray_action(app: &AppHandle, context: &Context, action: &str) {
                 copy_server_url(app, context, &url);
             }
         }
-        "config-dir" | "log-dir" => {
+        // Config and launcher.log share the state directory: one entry opens both.
+        "config-dir" => {
             queue_open(
                 context,
                 OpenTarget::Directory(context.state_dir.as_ref().clone()),

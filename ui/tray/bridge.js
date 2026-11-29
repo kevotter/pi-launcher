@@ -78,7 +78,7 @@ export function createTrayBridge({
     if (!size || !Number.isFinite(size.width) || !Number.isFinite(size.height) || size.width <= 0 || size.height <= 0) return;
     // Match the native allow-list; oversize fonts still get a bounded viewport
     // with an accessible scrolling fallback, rather than a rejected first show.
-    const width = Math.min(480, Math.max(280, Math.ceil(size.width)));
+    const width = Math.min(480, Math.max(200, Math.ceil(size.width)));
     const height = Math.min(900, Math.max(160, Math.ceil(size.height)));
     const key = `${width}-${height}`;
     if (key === lastSize) return;

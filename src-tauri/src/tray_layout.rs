@@ -1,6 +1,12 @@
 //! Bounded logical-pixel sizing signals accepted only from the bundled tray.
 
-pub(crate) const DEFAULT_WIDTH: u32 = 280;
+// Only a first-paint guess: the tray page reports its real content width and
+// the window is resized to it, so this only has to be close enough to keep the
+// initial frame from showing a wide transparent strip.
+pub(crate) const DEFAULT_WIDTH: u32 = 224;
+// The content floor, not a design width: the card is as wide as its widest
+// single line, so this only keeps a degenerate (label-less) page readable.
+pub(crate) const MIN_WIDTH: u32 = 200;
 pub(crate) const MAX_WIDTH: u32 = 480;
 pub(crate) const MAX_HEIGHT: u32 = 900;
 
@@ -24,7 +30,7 @@ impl Size {
             width: dimension(width)?,
             height: dimension(height)?,
         };
-        ((280..=MAX_WIDTH).contains(&size.width) && (160..=MAX_HEIGHT).contains(&size.height))
+        ((MIN_WIDTH..=MAX_WIDTH).contains(&size.width) && (160..=MAX_HEIGHT).contains(&size.height))
             .then_some(size)
     }
 
@@ -55,7 +61,7 @@ mod tests {
     fn accepts_only_bounded_integer_content_sizes() {
         for (action, width, height) in [
             ("resize-328-417", 328, 417),
-            ("resize-280-160", 280, 160),
+            ("resize-200-160", 200, 160),
             ("resize-480-900", 480, 900),
         ] {
             assert_eq!(Size::from_action(action), Some(Size { width, height }));
@@ -65,7 +71,7 @@ mod tests {
     #[test]
     fn rejects_malformed_and_unbounded_signals() {
         for action in [
-            "resize-279-400",
+            "resize-199-400",
             "resize-481-400",
             "resize-328-159",
             "resize-328-901",

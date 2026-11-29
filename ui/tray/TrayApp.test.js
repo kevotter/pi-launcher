@@ -55,7 +55,7 @@ afterEach(() => {
 describe('real PrimeVue tray mounted with Vue createApp', () => {
   it('mounts real components, requests replay, and does not mutate a missing/default-false startup registration', async () => {
     expect(root.querySelectorAll('.p-toggleswitch')).toHaveLength(1);
-    expect(root.querySelectorAll('button.p-button')).toHaveLength(7);
+    expect(root.querySelectorAll('button.p-button')).toHaveLength(6);
     expect(root.querySelectorAll('.p-divider')).toHaveLength(3);
     expect(actions()).toContain('ready');
     expect(toggles()).toEqual([]);
@@ -73,12 +73,12 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
     await state({ enabled: true, error: null });
     expect(input().checked).toBe(true);
     expect(input().getAttribute('aria-checked')).toBe('true');
-    // The address row is gone; the version now sits in the header, between the
-    // name and the status badge.
+    // The address row is gone; version and state share one chip in the header.
     expect(root.querySelector('#endpoint')).toBeNull();
     expect(q('#version').textContent).toBe('v1.2.3');
-    expect(q('#version').parentElement.nextElementSibling.id).toBe('badge');
-    expect(q('#badge-text').textContent).toBe('运行中');
+    expect(q('#version').parentElement.id).toBe('status');
+    expect(q('#status').getAttribute('data-status')).toBe('running');
+    expect(q('#status-text').textContent).toBe('运行中');
   });
 
   it('shows the header version only when native state reports one', async () => {
@@ -89,7 +89,7 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
     window.__setTrayState({ version: '0.1.5' });
     await flush();
     expect(q('#version').textContent).toBe('v0.1.5');
-    expect(q('#version').title).toBe('当前版本 v0.1.5');
+    expect(q('#status').title).toContain('当前版本 v0.1.5');
   });
 
   it('shows an explicitly unknown disabled switch with tooltip and live error, not an off state or visible footnote', async () => {
@@ -175,33 +175,33 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
 
   it('reports running, unresponsive, starting and stopped states, with a guarded restart action', async () => {
     await state({ enabled: false }, { startedAt: Date.now() - 7_995_000 });
-    expect(q('#badge-text').textContent).toBe('运行中');
-    expect(q('#badge').getAttribute('data-status')).toBe('running');
+    expect(q('#status-text').textContent).toBe('运行中');
+    expect(q('#status').getAttribute('data-status')).toBe('running');
     // Uptime is a tooltip, not a second header line.
-    expect(q('#badge').title).toBe('本地服务已就绪 · 已运行 2 小时 13 分');
+    expect(q('#status').title).toContain('本地服务已就绪 · 已运行 2 小时 13 分');
     expect(root.querySelector('.tray-head p')).toBeNull();
     expect(q('#action-restart').disabled).toBe(false);
 
     await state({ enabled: false }, { healthy: false });
-    expect(q('#badge-text').textContent).toBe('无响应');
-    expect(q('#badge').getAttribute('data-status')).toBe('unresponsive');
+    expect(q('#status-text').textContent).toBe('无响应');
+    expect(q('#status').getAttribute('data-status')).toBe('unresponsive');
     // A stale push must not turn a live backend into "stopped".
     expect(q('#action-browser').disabled).toBe(false);
 
     await state({ enabled: false }, {
       ready: false, starting: true, canRestart: false, endpoint: '', startedAt: null,
     });
-    expect(q('#badge-text').textContent).toBe('启动中');
-    expect(q('#badge').getAttribute('data-status')).toBe('starting');
+    expect(q('#status-text').textContent).toBe('启动中');
+    expect(q('#status').getAttribute('data-status')).toBe('starting');
     expect(q('#action-restart').disabled).toBe(true);
     expect(q('#action-browser').disabled).toBe(true);
 
     await state({ enabled: false }, {
       ready: false, starting: false, stopped: true, canRestart: true, endpoint: '',
     });
-    expect(q('#badge-text').textContent).toBe('已停止');
-    expect(q('#badge').getAttribute('data-status')).toBe('stopped');
-    expect(q('#badge').title).toBe('本地服务未在运行');
+    expect(q('#status-text').textContent).toBe('已停止');
+    expect(q('#status').getAttribute('data-status')).toBe('stopped');
+    expect(q('#status').title).toContain('本地服务未在运行');
     expect(q('#action-restart').disabled).toBe(false);
     q('#action-restart').click();
     expect(actions()).toContain('restart');
@@ -211,13 +211,14 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
     expect(q('#action-browser').disabled).toBe(true);
     expect(q('#action-copy').disabled).toBe(true);
     await state({ enabled: false });
-    for (const action of ['show', 'browser', 'copy', 'restart', 'config-dir', 'log-dir', 'quit']) {
+    for (const action of ['show', 'browser', 'copy', 'restart', 'config-dir', 'quit']) {
       const button = q(`[data-action="${action}"]`);
       expect(button.tagName).toBe('BUTTON');
       expect(button.tabIndex).toBe(0);
       button.click();
     }
-    expect(actions()).toEqual(expect.arrayContaining(['show', 'browser', 'copy', 'restart', 'config-dir', 'log-dir', 'quit']));
+    expect(actions()).toEqual(expect.arrayContaining(['show', 'browser', 'copy', 'restart', 'config-dir', 'quit']));
+    expect(root.querySelector('[data-action="log-dir"]')).toBeNull();
     const escape = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true });
     document.dispatchEvent(escape);
     expect(escape.defaultPrevented).toBe(true);
