@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.7 — Publishing from the workflow page
+
+- A manual "Build Windows" run now asks what to do with the result: `build-only` (the default) stops at the run artifact, `build-and-publish` also creates the GitHub Release. Before anything is compiled, publish mode checks that every version file names the same build, that CHANGELOG has a section for it, and that `v<version>` is still free, so a forgotten version bump fails in seconds instead of after the twenty-minute build. `publish-release.js` still re-reads GitHub's state and remains the authority on whether the release is created.
+- Readiness probing reads the Windows listener table once per poll at steady state instead of twice: the reused buffer passes in its own size, so the kernel answers `ERROR_INSUFFICIENT_BUFFER` only when the table genuinely outgrew it. Rows are read by field offset and the reported entry count is clamped to the bytes actually held, so a buffer left larger than the current table cannot be walked past its end. Both are call-count and bounds changes, not a measured cold-start figure.
+- The tray's trimmed theme preset moved to `ui/tray/theme.js`, and both the tray entry and `TrayApp.test.js` mount that one object. A token the popover needs but the trimmed preset lost now fails the component tests instead of only appearing as an unstyled tray.
+- The manifest test restores `bin/pi-web.js` before tampering with a `node_modules` file, so that case can only pass if dependency bytes are hashed too; a mode that skipped `node_modules/` would now fail on its own.
+
 ## 0.1.6 — Tray version label
 
 - The tray header is now two lines: `Pi Launcher` with a right-aligned status chip on the first, the running build (`v0.1.6`) as a quiet grey sub-line beneath it. The chip says the state in words — 运行中 green, 启动中 grey with a hollow dot for the in-between, 无响应 amber, 已停止 red — instead of encoding that state in a build number's colour, and the tooltip keeps the longer hint plus the uptime. The version still comes from the crate manifest and travels in the same `eval` state push, so the menu needs no IPC; a push without a version simply leaves the sub-line out.

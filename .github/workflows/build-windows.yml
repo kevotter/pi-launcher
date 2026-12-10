@@ -3,11 +3,14 @@ name: Build Windows
 on:
   workflow_dispatch:
     inputs:
-      publish_release:
-        description: Publish to GitHub Release (create version tag)
-        type: boolean
-        required: false
-        default: false
+      mode:
+        description: "build-only keeps the installer as a run artifact; build-and-publish also creates the GitHub Release"
+        type: choice
+        required: true
+        default: build-only
+        options:
+          - build-only
+          - build-and-publish
 
 permissions:
   contents: read
@@ -23,6 +26,29 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      # A publish run must fail in seconds, not after the twenty-minute build,
+      # when the version, its changelog section or the tag is not ready.
+      # publish-release.js re-reads GitHub at the last moment and stays the
+      # authority; this only moves the common mistake forward.
+      - name: Refuse to publish a version that is not ready
+        if: ${{ inputs.mode == 'build-and-publish' }}
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const { checkVersion } = require('./scripts/check-version.js')
+            const { readReleaseNotes } = require('./scripts/publish-release.js')
+            // Both are local reads, so this costs no API call.
+            const version = checkVersion()
+            await readReleaseNotes(version)
+            try {
+              await github.rest.git.getRef({ ...context.repo, ref: `tags/v${version}` })
+            } catch (error) {
+              if (error.status !== 404) throw error
+              core.notice(`v${version} is not tagged yet; this run may publish it`)
+              return
+            }
+            core.setFailed(`Tag v${version} already exists; bump the version before publishing`)
 
       # Actions use Node 24 internally; keep the project toolchain on Node 22.
       - name: Set up Node.js 22
@@ -80,7 +106,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'build-and-publish' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

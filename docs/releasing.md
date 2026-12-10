@@ -1,4 +1,4 @@
-# Windows 构建与发布清单（Tauri 0.1.6）
+# Windows 构建与发布清单（Tauri 0.1.7）
 
 面向维护者/AI。先读 [AGENTS](../AGENTS.md) 和 [维护说明](ai-maintenance.md)。
 普通用户安装见 [README](../README.md)。以下是待执行清单，不是新安装器已通过验收的声明。
@@ -91,7 +91,7 @@ Tauri `beforeBuildCommand` 先执行 `npm run build:ui`，Vite 编译两页并�
 
 本地唯一交付目录使用 Tauri 默认的 `src-tauri/target/release/bundle/nsis/`：
 
-- `Pi Launcher_0.1.6_x64-setup.exe`：保留 Tauri 原生文件名，同版本重打包覆盖旧包。
+- `Pi Launcher_0.1.7_x64-setup.exe`：保留 Tauri 原生文件名，同版本重打包覆盖旧包。
 - `SHA256SUMS.txt`：`npm run stage:installer` 原地验证当前版本/架构/产品名、MZ 签名并更新校验和，不复制 EXE、不创建 dist。
 
 仅 GitHub Actions 发布时，显式传入 `--release-output <runner.temp>/pi-launcher-release`，
@@ -113,10 +113,15 @@ push/PR 执行 Windows Node 工具检查及 Rust fmt/test/clippy，Node 22 缓�
 官方 Actions 已升级为 Node 24 运行时版本；这与项目使用的 Node 22 工具链相互独立。
 检查同时编译 Vue 前端、运行组件测试和独立 Edge 的冒烟检查（两个页面能加载、未被 CSP 拦住）；不构建安装器，不触发发布，不调用模型。工作流存在不代表检查已执行。
 
-### 手动 Build Windows（默认仅附件）
+### 手动 Build Windows（网页上选 build-only / build-and-publish）
 
 `.github/workflows/build-windows.yml` **仅 `workflow_dispatch`**；普通 push/PR/tag 不打包或发布。
-选择明确源码后运行，`publish_release` 默认 false。
+在网页 Run workflow 时选定源码 ref，并选 `mode`：`build-only`（默认，只产出本次 run 的附件）或
+`build-and-publish`（编译并创建 GitHub Release，即打 `v<package version>` 标签、上传附件后公开）。
+`build-and-publish` 在检出之后、安装依赖与编译之前先做一次前置检查：版本文件一致（`scripts/check-version.js`）、
+CHANGELOG 有目标版本小节（`readReleaseNotes`）、`v<version>` 标签未被占用；任一不满足立即失败，
+不用等二十分钟打包才发现版本号没升。`publish-release.js` 发布前仍会重新读取 GitHub 状态并作最终判定，
+前置检查只是把常见错误提前，不取代它。
 
 - build job 保持 `contents: read`，检出 `github.sha`，不跟随移动分支头，不持久化 checkout 凭据。
 - Windows runner、Node 22/npm cache、Rust stable >=1.90 MSVC、rustfmt/clippy/Cargo cache。
@@ -127,12 +132,12 @@ push/PR 执行 Windows Node 工具检查及 Rust fmt/test/clippy，Node 22 缓�
 
 ### 可选独立 Release job
 
-仅手动勾选发布且 build 成功后执行；**只有 release job** 申请 `contents: write`，使用内置 `GITHUB_TOKEN`。
+仅 `mode=build-and-publish` 且 build 成功后执行；**只有 release job** 申请 `contents: write`，使用内置 `GITHUB_TOKEN`。
 若组织策略拒绝写权限则失败，不绕过策略。Ubuntu 仅负责上传附件，不运行 Win32 Rust 测试。
 
 1. 检出与 build 相同的固定 SHA，下载本次 run 的附件，不重新构建。
 2. `publish-release.js` 校验纯文件/非 symlink、ASCII 白名单与 EXE 哈希，缓存已校验字节后上传。
-3. 从该 SHA 的 package version 生成 `v0.1.6`，完整分页查询所有 Release（含未打标签的草稿）。
+3. 从该 SHA 的 package version 生成 `v0.1.7`，完整分页查询所有 Release（含未打标签的草稿）。
    已有同名 tag 或 Release 就停止，即使 tag 指向同一 SHA；API 查询失败不当作不存在。
 4. 原子创建指向构建 SHA 的 tag，再建草稿；上传 EXE/校验文件并检查服务端实际文件名一致后才公开。
    prerelease 标记按版本识别，body 顶部含 Tauri 版直接覆盖升级与数据保留警告（旧 Electron 迁移只在 README 说明）；正文 notes 取自 CHANGELOG 该版本小节。
