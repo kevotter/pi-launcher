@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, nextTick } from 'vue';
 import PrimeVue from 'primevue/config';
-import Aura from '@primeuix/themes/aura';
 import TrayApp from './TrayApp.vue';
+import { trayTheme } from './theme.js';
 
 let app;
 let root;
@@ -42,7 +42,7 @@ beforeEach(async () => {
   root = document.createElement('div');
   document.body.append(root);
   app = createApp(TrayApp);
-  app.use(PrimeVue, { ripple: false, theme: { preset: Aura, options: { darkModeSelector: 'system' } } });
+  app.use(PrimeVue, { ripple: false, theme: { preset: trayTheme, options: { darkModeSelector: 'system' } } });
   app.mount(root);
   await flush();
 });

@@ -60,7 +60,12 @@ test("manifest checks verify bytes, repository, fingerprint, safe paths and requ
   assert.throws(() => readRelease(root), /Missing manifest entry/)
   save(manifest)
   fs.writeFileSync(path.join(root, "bin/pi-web.js"), "tampered")
-  assert.throws(() => readRelease(root), /Hash mismatch/)
+  assert.throws(() => readRelease(root), /Hash mismatch: bin\/pi-web\.js/)
+  // The entry a looser mode used to skip. Restoring the first file keeps this
+  // case about dependency bytes alone, so it fails for the reason it claims.
+  fs.writeFileSync(path.join(root, "bin/pi-web.js"), "fixture")
+  fs.writeFileSync(path.join(root, "node_modules/next/package.json"), JSON.stringify({ name: "next", version: "tampered" }))
+  assert.throws(() => readRelease(root), /Hash mismatch: node_modules\/next\/package\.json/)
 })
 
 test("manifest normalizes only Next preview secrets, not other runtime content", () => {

@@ -98,8 +98,8 @@ mod win {
 
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
@@ -111,6 +111,9 @@ mod win {
     const IPV6_ANY: [u8; 16] = [0; 16];
     const IPV6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     const IPV6_MAPPED_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+    /// Both listener tables are `dwNumEntries` followed by that many rows, so
+    /// rows start this many bytes into the raw buffer.
+    const TABLE_HEADER: usize = std::mem::size_of::<u32>();
 
     thread_local! {
         /// Reused across probes. Readiness asks for the listener table every
@@ -128,7 +131,12 @@ mod win {
             let mut words = cell.borrow_mut();
             // A u32 buffer, not u8: both tables are cast to structs of u32-aligned
             // fields, and a byte vector is not guaranteed to be suitably aligned.
-            let mut size: u32 = 0;
+            //
+            // Start from the buffer we already hold. Passing 0 forced an
+            // ERROR_INSUFFICIENT_BUFFER round on every probe even when the
+            // reused buffer was already large enough, which is the one extra
+            // Win32 call that made reuse worth less than it looked.
+            let mut size: u32 = (words.len() * 4) as u32;
             for _ in 0..4 {
                 let code = unsafe {
                     GetExtendedTcpTable(
@@ -141,19 +149,18 @@ mod win {
                     )
                 };
                 if code == ERROR_INSUFFICIENT_BUFFER {
-                    words.resize((size as usize).div_ceil(4).max(1), 0);
-                    // Announce the buffer we now hold instead of the stale
-                    // smaller request, so a reused buffer that is already big
-                    // enough completes on the next round rather than growing
-                    // again.
+                    // `size` now holds the bytes required. Grow to it and never
+                    // shrink: the table size is a high-water mark, and handing
+                    // capacity back would just cost the same call again later.
+                    if size as usize > words.len() * 4 {
+                        words.resize((size as usize).div_ceil(4).max(1), 0);
+                    }
                     size = (words.len() * 4) as u32;
                     continue;
                 }
                 if code != 0 {
                     return None;
                 }
-                // The rows are bounded by `dwNumEntries`, which the kernel fills
-                // in; a reused buffer may be longer than the rows it now holds.
                 return Some(inspect(&words));
             }
             // Kept growing for four rounds: the table is churning. Say nothing
@@ -162,19 +169,32 @@ mod win {
         })
     }
 
+    /// Reads `dwNumEntries` and the rows that follow it straight out of the raw
+    /// table buffer, clamped to what the buffer can actually hold.
+    ///
+    /// Rows are addressed by offset rather than by casting the buffer to
+    /// `MIB_TCPTABLE_OWNER_PID`/`MIB_TCP6TABLE_OWNER_PID`: a reused buffer can be
+    /// longer than the rows it currently holds, so the count the kernel reports
+    /// is not on its own proof that the buffer carries that many rows. `T` is
+    /// always one of those two row structs, whose fields are `u32`-aligned, and
+    /// the base is a `Vec<u32>`, so the offset stays properly aligned.
+    unsafe fn table_rows<T>(words: &[u32]) -> &[T] {
+        debug_assert!(std::mem::align_of::<T>() <= std::mem::align_of::<u32>());
+        let base = words.as_ptr().cast::<u8>();
+        let count = unsafe { base.cast::<u32>().read_unaligned() } as usize;
+        let room = (words.len() * 4).saturating_sub(TABLE_HEADER) / std::mem::size_of::<T>();
+        unsafe { std::slice::from_raw_parts(base.add(TABLE_HEADER).cast::<T>(), count.min(room)) }
+    }
+
     fn v4_port_is_listening(port: u16) -> Option<bool> {
         with_listener_table(AF_INET, |words| {
             if words.is_empty() {
                 return false;
             }
-            let table = words.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-            unsafe {
-                let count = (*table).dwNumEntries as usize;
-                let rows = std::slice::from_raw_parts((*table).table.as_ptr(), count);
-                rows.iter().any(|row| {
-                    local_port(row.dwLocalPort) == port && matches!(row.dwLocalAddr, ANY | LOOPBACK)
-                })
-            }
+            let rows: &[MIB_TCPROW_OWNER_PID] = unsafe { table_rows(words) };
+            rows.iter().any(|row| {
+                local_port(row.dwLocalPort) == port && matches!(row.dwLocalAddr, ANY | LOOPBACK)
+            })
         })
     }
 
@@ -183,18 +203,14 @@ mod win {
             if words.is_empty() {
                 return false;
             }
-            let table = words.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
-            unsafe {
-                let count = (*table).dwNumEntries as usize;
-                let rows = std::slice::from_raw_parts((*table).table.as_ptr(), count);
-                rows.iter().any(|row: &MIB_TCP6ROW_OWNER_PID| {
-                    local_port(row.dwLocalPort) == port
-                        && matches!(
-                            row.ucLocalAddr,
-                            IPV6_ANY | IPV6_LOOPBACK | IPV6_MAPPED_LOOPBACK
-                        )
-                })
-            }
+            let rows: &[MIB_TCP6ROW_OWNER_PID] = unsafe { table_rows(words) };
+            rows.iter().any(|row: &MIB_TCP6ROW_OWNER_PID| {
+                local_port(row.dwLocalPort) == port
+                    && matches!(
+                        row.ucLocalAddr,
+                        IPV6_ANY | IPV6_LOOPBACK | IPV6_MAPPED_LOOPBACK
+                    )
+            })
         })
     }
 
