@@ -44,18 +44,23 @@ test("manifest checks verify bytes, repository, fingerprint, safe paths and requ
     arch: process.arch, files, id: `${commit}-${sha256(JSON.stringify(files)).slice(0, 16)}` }
   const save = value => fs.writeFileSync(path.join(root, "source-release.json"), JSON.stringify(value))
   save(manifest)
-  assert.equal(readRelease(root, "full", "https://example.org/team/custom").commit, commit)
-  assert.throws(() => readRelease(root, "none", "https://example.org/team/other"), /Invalid source release/)
-  fs.writeFileSync(path.join(root, "bin/pi-web.js"), "tampered")
-  assert.throws(() => readRelease(root, "full"), /Hash mismatch/)
-  assert.equal(readRelease(root, "none").commit, commit)
+  assert.equal(readRelease(root, "https://example.org/team/custom").commit, commit)
+  assert.throws(() => readRelease(root, "https://example.org/team/other"), /Invalid source release/)
+  // Every check below runs with full verification now, so none of them may rely
+  // on skipping the byte hashes. Order matters only for the last one, which
+  // tampers with a file the earlier cases need intact.
   save({ ...manifest, id: "wrong" })
-  assert.throws(() => readRelease(root, "none"), /fingerprint/)
+  assert.throws(() => readRelease(root), /fingerprint/)
+  save({ ...manifest, version: "2.0.0" })
+  assert.throws(() => readRelease(root), /version mismatch/)
   save({ ...manifest, files: { ...files, "../escape": sha256("fixture") } })
-  assert.throws(() => readRelease(root, "none"), /Unsafe manifest entry/)
+  assert.throws(() => readRelease(root), /Unsafe manifest entry/)
   const missing = { ...files }; delete missing["bin/pi-web.js"]
   save({ ...manifest, files: missing })
-  assert.throws(() => readRelease(root, "none"), /Missing manifest entry/)
+  assert.throws(() => readRelease(root), /Missing manifest entry/)
+  save(manifest)
+  fs.writeFileSync(path.join(root, "bin/pi-web.js"), "tampered")
+  assert.throws(() => readRelease(root), /Hash mismatch/)
 })
 
 test("manifest normalizes only Next preview secrets, not other runtime content", () => {

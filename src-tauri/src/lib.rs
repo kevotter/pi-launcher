@@ -229,9 +229,6 @@ struct Context {
     window: window_state::Store,
     /// A start attempt is in progress, so "重启" must not queue a second one.
     starting: Arc<AtomicBool>,
-    /// The backend is gone (crashed or failed to start) but the launcher is
-    /// still alive and can restart it.
-    stopped: Arc<AtomicBool>,
     /// Bumped for every start attempt. A watcher belongs to one generation, so
     /// an intentional restart cannot be reported as a crash.
     generation: Arc<AtomicU64>,
@@ -280,7 +277,6 @@ impl Context {
             tray_open_requested: Arc::new(AtomicBool::new(false)),
             window,
             starting: Arc::new(AtomicBool::new(false)),
-            stopped: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             lifecycle: Arc::new(Mutex::new(())),
             healthy: Arc::new(AtomicBool::new(false)),
@@ -701,7 +697,9 @@ fn update_tray_state(app: &AppHandle) {
     // Only what the popover actually renders. The address is no longer part of
     // the menu; copying it stays available through the `copy` action. The
     // version comes from the crate manifest, which `check:version` keeps in
-    // step with package.json and tauri.conf.json.
+    // step with package.json and tauri.conf.json. There is no "stopped" field:
+    // the popover derives 已停止 from `starting` and `ready`, so sending it too
+    // would only be a second source of truth that can disagree.
     let ready = lock(&context.server).is_some();
     let autostart = lock(&context.autostart).clone();
     let starting = context.starting.load(Ordering::SeqCst);
@@ -718,7 +716,6 @@ fn update_tray_state(app: &AppHandle) {
         "ready": ready,
         "healthy": context.healthy.load(Ordering::SeqCst),
         "starting": starting,
-        "stopped": context.stopped.load(Ordering::SeqCst),
         "startedAt": started_at,
         "canRestart": !starting && !context.quitting.load(Ordering::SeqCst),
         "version": env!("CARGO_PKG_VERSION"),
@@ -1266,7 +1263,6 @@ fn startup(context: Context, app: AppHandle, receiver: mpsc::Receiver<Command>) 
         context.starting.store(false, Ordering::SeqCst);
         if let Some(error) = failure {
             if !context.quitting.load(Ordering::SeqCst) {
-                context.stopped.store(true, Ordering::SeqCst);
                 report_start_failure(&context, &app, &state_dir, &error);
             }
         }
@@ -1295,7 +1291,6 @@ fn startup(context: Context, app: AppHandle, receiver: mpsc::Receiver<Command>) 
                 *lock(&context.last_error) = None;
                 *lock(&context.last_phase) = None;
                 context.closed.store(false, Ordering::SeqCst);
-                context.stopped.store(false, Ordering::SeqCst);
                 context.healthy.store(false, Ordering::SeqCst);
                 log(&state_dir, "Restart requested from the tray");
                 go_to_loading_page(&app, &context, true);
@@ -1337,7 +1332,6 @@ fn launch(
                 log(&state_dir, "Start cancelled: the launcher is quitting");
                 return None;
             }
-            context.stopped.store(true, Ordering::SeqCst);
             report_start_failure(context, app, &state_dir, &error);
             return None;
         }
@@ -1346,7 +1340,6 @@ fn launch(
     *lock(&context.server) = Some(server.clone());
     *lock(&context.started_at) = Some(SystemTime::now());
     *lock(&context.last_error) = None;
-    context.stopped.store(false, Ordering::SeqCst);
     context.healthy.store(true, Ordering::SeqCst);
     let generation = context.generation.fetch_add(1, Ordering::SeqCst) + 1;
     emit_phase(app, "workspace", port);
@@ -1394,17 +1387,16 @@ fn launch(
 
     if backend.spawned() {
         spawn_child_watcher(context, app, backend.child_handle(), generation);
-    } else if server.owned {
-        if let Some(info) = server.info.clone() {
-            spawn_adopted_watcher(context, app, info, generation);
-        }
+    } else if let Some(info) = server.info.clone() {
+        // Owned but not spawned by this attempt: a recorded instance we adopted.
+        spawn_adopted_watcher(context, app, info, generation);
     }
     spawn_health_watcher(
         context,
         app,
         server.url.clone(),
         port,
-        server.owned,
+        server.info.is_some(),
         generation,
     );
     Some(server)
@@ -1569,7 +1561,6 @@ fn external_backend_stopped(context: &Context, app: &AppHandle, generation: u64)
     *lock(&context.server) = None;
     *lock(&context.started_at) = None;
     context.healthy.store(false, Ordering::SeqCst);
-    context.stopped.store(true, Ordering::SeqCst);
 
     let report = ErrorReport {
         heading: "本地服务已停止",
@@ -1617,7 +1608,6 @@ fn backend_exited(context: &Context, app: &AppHandle, generation: u64, code: i32
     *lock(&context.server) = None;
     *lock(&context.started_at) = None;
     context.healthy.store(false, Ordering::SeqCst);
-    context.stopped.store(true, Ordering::SeqCst);
 
     let report = ErrorReport {
         heading: "本地服务已停止",
@@ -1720,8 +1710,9 @@ fn show_startup_dialog(state_dir: &Path, message: String) {
 }
 
 fn stop_backend(backend: &mut PiBackend, port: u16, server: &ServerInfo, state_dir: &Path) {
-    // An adopted external Pi Web is not ours to stop.
-    if !server.owned {
+    // An adopted external Pi Web is not ours to stop: no verified identity, so
+    // no ownership.
+    if server.info.is_none() {
         return;
     }
     if let Err(error) = backend.stop(port, server.info.as_ref()) {
@@ -1800,7 +1791,6 @@ fn fatal(context: &Context, app: &AppHandle, state_dir: &Path, error: &dyn Displ
     *lock(&context.server) = None;
     *lock(&context.started_at) = None;
     context.healthy.store(false, Ordering::SeqCst);
-    context.stopped.store(true, Ordering::SeqCst);
     update_tray_state(app);
     // Show it in the window as well, but only while the loading page is up —
     // writing into the remote Pi Web document would be an intrusion.

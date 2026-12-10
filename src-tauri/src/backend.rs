@@ -32,10 +32,15 @@ pub struct BackendSpec {
     pub label: String,
 }
 
+/// What the launcher hands on to the windows: where the backend is, and the
+/// verified identity of the process it owns.
+///
+/// Ownership is `info.is_some()` rather than a separate flag — an adopted
+/// external server is exactly the case where no verified `ProcessInfo` exists,
+/// so a second field could only ever repeat this one or disagree with it.
 #[derive(Clone, Debug)]
 pub struct ServerInfo {
     pub url: String,
-    pub owned: bool,
     pub info: Option<ProcessInfo>,
     pub version: Option<String>,
 }
@@ -560,7 +565,6 @@ impl PiBackend {
             }
             return Ok(ServerInfo {
                 url,
-                owned: existing.is_some(),
                 version: existing.as_ref().and_then(|v| v.version.clone()),
                 info: existing,
             });
@@ -778,7 +782,6 @@ impl PiBackend {
                     );
                     return Ok(ServerInfo {
                         url,
-                        owned: true,
                         version: Some(spec.version.clone()),
                         info: Some(info),
                     });
@@ -1581,7 +1584,7 @@ http.createServer((req, res) => {
         let mut fixture = LifecycleFixture::new(false);
         let port = fixture.backend.port();
         let server = fixture.backend.start(port).unwrap();
-        assert!(server.owned);
+        assert!(server.info.is_some());
         assert!(!is_port_free(port));
         assert!(fixture.backend.record_path(port).is_file());
         fixture.backend.stop(port, server.info.as_ref()).unwrap();
@@ -1599,7 +1602,7 @@ http.createServer((req, res) => {
         fixture.spawn_external();
         let port = fixture.backend.port();
         let server = fixture.backend.start(port).unwrap();
-        assert!(!server.owned);
+        assert!(server.info.is_none());
         assert!(!fixture.backend.spawned());
         fixture.backend.stop(port, server.info.as_ref()).unwrap();
         assert!(fixture

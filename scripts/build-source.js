@@ -150,7 +150,7 @@ async function main() {
       id: `${commit}-${sha256(JSON.stringify(files)).slice(0, 16)}`, files,
       validation: { tests: scope, fullSuiteCertified: scope === "full", typecheck: scope !== "none", lint: scope !== "none", build: true, artifactVersionCheck: true } }
     fs.writeFileSync(path.join(artifact, "source-release.json"), JSON.stringify(manifest, null, 2), "utf8")
-    readRelease(artifact, "full", repository)
+    readRelease(artifact, repository)
     artifactComplete = true
     deliverArtifact(artifact, output)
     delivered = true

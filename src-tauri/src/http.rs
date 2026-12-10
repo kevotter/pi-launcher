@@ -93,6 +93,7 @@ pub fn is_listening(port: u16) -> bool {
 
 #[cfg(windows)]
 mod win {
+    use std::cell::RefCell;
     use std::ffi::c_void;
 
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
@@ -111,68 +112,90 @@ mod win {
     const IPV6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     const IPV6_MAPPED_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
 
-    fn query_listener_table(family: u16) -> Option<Vec<u32>> {
-        // A u32 buffer, not u8: both tables are cast to structs of u32-aligned
-        // fields, and a byte vector is not guaranteed to be suitably aligned.
-        let mut words: Vec<u32> = Vec::new();
-        let mut size: u32 = 0;
-        for _ in 0..4 {
-            let code = unsafe {
-                GetExtendedTcpTable(
-                    words.as_mut_ptr().cast::<c_void>(),
-                    &mut size,
-                    0,
-                    u32::from(family),
-                    TCP_TABLE_OWNER_PID_LISTENER,
-                    0,
-                )
-            };
-            if code == ERROR_INSUFFICIENT_BUFFER {
-                words.resize((size as usize).div_ceil(4).max(1), 0);
-                continue;
+    thread_local! {
+        /// Reused across probes. Readiness asks for the listener table every
+        /// 20 ms while the backend boots, and the table is far larger than the
+        /// one port being looked for, so allocating it fresh each round was the
+        /// bulk of the work. `RefCell` is enough: the IPv4 and IPv6 lookups
+        /// never nest, and every thread keeps its own buffer.
+        static LISTENER_WORDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Fetches the listener table for `family` and hands it to `inspect`.
+    /// `None` means the query itself failed, never "nothing is listening".
+    fn with_listener_table<T>(family: u16, inspect: impl FnOnce(&[u32]) -> T) -> Option<T> {
+        LISTENER_WORDS.with(|cell| {
+            let mut words = cell.borrow_mut();
+            // A u32 buffer, not u8: both tables are cast to structs of u32-aligned
+            // fields, and a byte vector is not guaranteed to be suitably aligned.
+            let mut size: u32 = 0;
+            for _ in 0..4 {
+                let code = unsafe {
+                    GetExtendedTcpTable(
+                        words.as_mut_ptr().cast::<c_void>(),
+                        &mut size,
+                        0,
+                        u32::from(family),
+                        TCP_TABLE_OWNER_PID_LISTENER,
+                        0,
+                    )
+                };
+                if code == ERROR_INSUFFICIENT_BUFFER {
+                    words.resize((size as usize).div_ceil(4).max(1), 0);
+                    // Announce the buffer we now hold instead of the stale
+                    // smaller request, so a reused buffer that is already big
+                    // enough completes on the next round rather than growing
+                    // again.
+                    size = (words.len() * 4) as u32;
+                    continue;
+                }
+                if code != 0 {
+                    return None;
+                }
+                // The rows are bounded by `dwNumEntries`, which the kernel fills
+                // in; a reused buffer may be longer than the rows it now holds.
+                return Some(inspect(&words));
             }
-            if code != 0 {
-                return None;
-            }
-            return Some(words);
-        }
-        // Kept growing for four rounds: the table is churning. Say nothing
-        // rather than read a buffer that was never filled.
-        None
+            // Kept growing for four rounds: the table is churning. Say nothing
+            // rather than read a buffer that was never filled.
+            None
+        })
     }
 
     fn v4_port_is_listening(port: u16) -> Option<bool> {
-        let words = query_listener_table(AF_INET)?;
-        if words.is_empty() {
-            return Some(false);
-        }
-        let table = words.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-        unsafe {
-            let count = (*table).dwNumEntries as usize;
-            let rows = std::slice::from_raw_parts((*table).table.as_ptr(), count);
-            Some(rows.iter().any(|row| {
-                local_port(row.dwLocalPort) == port && matches!(row.dwLocalAddr, ANY | LOOPBACK)
-            }))
-        }
+        with_listener_table(AF_INET, |words| {
+            if words.is_empty() {
+                return false;
+            }
+            let table = words.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+            unsafe {
+                let count = (*table).dwNumEntries as usize;
+                let rows = std::slice::from_raw_parts((*table).table.as_ptr(), count);
+                rows.iter().any(|row| {
+                    local_port(row.dwLocalPort) == port && matches!(row.dwLocalAddr, ANY | LOOPBACK)
+                })
+            }
+        })
     }
 
     fn v6_port_is_listening(port: u16) -> Option<bool> {
-        let words = query_listener_table(AF_INET6)?;
-        if words.is_empty() {
-            return Some(false);
-        }
-        let table = words.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
-        unsafe {
-            let count = (*table).dwNumEntries as usize;
-            let rows = std::slice::from_raw_parts((*table).table.as_ptr(), count);
-            Some(rows.iter().any(|row: &MIB_TCP6ROW_OWNER_PID| {
-                local_port(row.dwLocalPort) == port
-                    && matches!(
-                        row.ucLocalAddr,
-                        IPV6_ANY | IPV6_LOOPBACK | IPV6_MAPPED_LOOPBACK
-                    )
-            }))
-        }
+        with_listener_table(AF_INET6, |words| {
+            if words.is_empty() {
+                return false;
+            }
+            let table = words.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+            unsafe {
+                let count = (*table).dwNumEntries as usize;
+                let rows = std::slice::from_raw_parts((*table).table.as_ptr(), count);
+                rows.iter().any(|row: &MIB_TCP6ROW_OWNER_PID| {
+                    local_port(row.dwLocalPort) == port
+                        && matches!(
+                            row.ucLocalAddr,
+                            IPV6_ANY | IPV6_LOOPBACK | IPV6_MAPPED_LOOPBACK
+                        )
+                })
+            }
+        })
     }
 
     /// `None` when the query itself failed, so the caller can pick a fallback.

@@ -26,12 +26,15 @@ function releaseFileHash(relative, content) {
   return sha256(content)
 }
 
-function readRelease(root, scope = "full", expectedRepository) {
+// Every caller — the builder and `verify-backend` alike — wants the same
+// answer, so there is no partial-verification scope: bytes, version and
+// fingerprint are always checked. `build:source --test-scope` is a different
+// switch (which tests the backend repo runs) and is untouched by this.
+function readRelease(root, expectedRepository) {
   const m = JSON.parse(fs.readFileSync(path.join(root, "source-release.json"), "utf8"))
   if (m.schema !== 1 || !m.repository || (expectedRepository && normalizeRepository(m.repository) !== normalizeRepository(expectedRepository)) || !/^[a-f0-9]{40}$/.test(m.commit)
     || !/^\d+\.\d+\.\d+$/.test(m.version) || m.platform !== process.platform || m.arch !== process.arch
-    || !m.files || typeof m.files !== "object" || Array.isArray(m.files)
-    || !["full", "app", "none"].includes(scope)) throw new Error(`Invalid source release: ${root}`)
+    || !m.files || typeof m.files !== "object" || Array.isArray(m.files)) throw new Error(`Invalid source release: ${root}`)
   normalizeRepository(m.repository)
   for (const required of ["package.json", "package-lock.json", ".next/BUILD_ID", "bin/pi-web.js", "next.config.mjs",
     "node_modules/next/package.json", "node_modules/@earendil-works/pi-coding-agent/package.json"]) {
@@ -42,11 +45,10 @@ function readRelease(root, scope = "full", expectedRepository) {
       || relative.split("/").some(part => !part || part === "." || part === "..") || !/^[a-f0-9]{64}$/.test(expected)) {
       throw new Error(`Unsafe manifest entry: ${relative}`)
     }
-    if ((scope === "full" || scope === "app" && !relative.startsWith("node_modules/"))
-      && releaseFileHash(relative, fs.readFileSync(path.join(root, relative))) !== expected) throw new Error(`Hash mismatch: ${relative}`)
+    if (releaseFileHash(relative, fs.readFileSync(path.join(root, relative))) !== expected) throw new Error(`Hash mismatch: ${relative}`)
   }
   if (m.id !== `${m.commit}-${sha256(JSON.stringify(m.files)).slice(0, 16)}`) throw new Error("Invalid source release fingerprint")
-  if (scope !== "none" && JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version !== m.version) throw new Error("Source release version mismatch")
+  if (JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version !== m.version) throw new Error("Source release version mismatch")
   return m
 }
 

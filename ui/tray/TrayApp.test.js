@@ -201,8 +201,10 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
     expect(q('#action-restart').disabled).toBe(true);
     expect(q('#action-browser').disabled).toBe(true);
 
+    // 已停止 needs no dedicated field: `ready: false` with no start in flight is
+    // the same statement, and the payload no longer carries one to disagree with.
     await state({ enabled: false }, {
-      ready: false, starting: false, stopped: true, canRestart: true, endpoint: '',
+      ready: false, starting: false, canRestart: true, endpoint: '',
     });
     expect(q('#status-text').textContent).toBe('已停止');
     expect(q('#status').getAttribute('data-status')).toBe('stopped');
