@@ -267,4 +267,28 @@ describe('real PrimeVue tray mounted with Vue createApp', () => {
     key(document, 'Escape');
     expect(open).not.toHaveBeenCalled();
   });
+
+  it('refreshes uptime on state pushes without running a background interval', async () => {
+    app.unmount();
+    app = null;
+    root.replaceChildren();
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval');
+    let wallClock = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => wallClock);
+
+    app = createApp(TrayApp);
+    app.use(PrimeVue, { ripple: false, theme: { preset: trayTheme, options: { darkModeSelector: 'system' } } });
+    app.mount(root);
+    await flush();
+    expect(intervalSpy).not.toHaveBeenCalled();
+
+    const startedAt = wallClock - 60_000;
+    await state({ enabled: false }, { startedAt });
+    expect(q('#status').title).toContain('已运行 1 分钟');
+
+    wallClock += 120_000;
+    window.__setTrayState({ ready: true });
+    await flush();
+    expect(q('#status').title).toContain('已运行 3 分钟');
+  });
 });

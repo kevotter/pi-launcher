@@ -242,6 +242,9 @@ impl Store {
             .saved
             .unwrap_or_else(|| Saved::with_size(DEFAULT_SIZE.0, DEFAULT_SIZE.1));
         change(&mut saved);
+        if inner.saved == Some(saved) {
+            return;
+        }
         inner.saved = Some(saved);
         inner.dirty = true;
         inner.revision = inner.revision.wrapping_add(1);
@@ -475,6 +478,43 @@ mod tests {
         let (_, restored) = Store::open(&dir);
         let restored = restored.expect("saved state");
         assert_eq!((restored.width, restored.height), MIN_SIZE);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_updates_do_not_mark_store_dirty_or_rewrite_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pi-launcher-window-unchanged-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join(FILE_NAME);
+        write(
+            &file,
+            Saved {
+                maximized: false,
+                ..saved(120, 80, 1000, 700)
+            },
+        )
+        .expect("seed window.json");
+
+        let (store, restored) = Store::open(&dir);
+        assert_eq!(restored, Some(saved(120, 80, 1000, 700)));
+        fs::remove_file(&file).expect("remove seed file");
+
+        store.record_maximized(false);
+        store.record_geometry(120, 80, 1000, 700);
+        assert!(!lock(&store.inner).dirty);
+        store.flush();
+        assert!(!file.exists(), "unchanged geometry must not rewrite file");
+
+        store.record_geometry(140, 80, 1000, 700);
+        assert!(lock(&store.inner).dirty);
+        store.flush();
+        assert!(file.exists());
+        let (_, updated) = Store::open(&dir);
+        assert_eq!(updated, Some(saved(140, 80, 1000, 700)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

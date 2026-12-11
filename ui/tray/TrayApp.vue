@@ -16,7 +16,6 @@ const now = ref(Date.now());
 const wrapper = ref(null);
 const card = ref(null);
 const content = ref(null);
-let clock;
 const startup = computed(() => state.value.autostart || {});
 const known = computed(() => typeof startup.value.enabled === 'boolean' && !startup.value.conflict);
 const enabled = computed(() => known.value && startup.value.enabled === true);
@@ -79,6 +78,7 @@ const serviceGroup = [
 ];
 const bridge = createTrayBridge({
   onState(value) {
+    now.value = Date.now();
     state.value = { ...state.value, ...value };
     // Resize-only payloads must not release an outstanding startup request.
     if (Object.hasOwn(value, 'autostart')) {
@@ -119,15 +119,10 @@ function startupEnter(event) {
 }
 
 onMounted(() => {
-  // Uptime is derived from the wall-clock start the native side reports, so a
-  // stale state push cannot freeze it. 20 s is enough for a minute-resolution
-  // label and costs nothing while the popover is hidden.
-  clock = setInterval(() => { now.value = Date.now(); }, 20000);
   void bridge.mounted([wrapper.value, card.value, content.value]);
 });
 onBeforeUnmount(() => {
   clearTimeout(toggleTimer);
-  clearInterval(clock);
   bridge.dispose();
 });
 </script>

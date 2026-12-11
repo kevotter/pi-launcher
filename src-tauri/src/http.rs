@@ -138,9 +138,14 @@ mod win {
             // Win32 call that made reuse worth less than it looked.
             let mut size: u32 = (words.len() * 4) as u32;
             for _ in 0..4 {
+                let buffer = if words.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    words.as_mut_ptr().cast::<c_void>()
+                };
                 let code = unsafe {
                     GetExtendedTcpTable(
-                        words.as_mut_ptr().cast::<c_void>(),
+                        buffer,
                         &mut size,
                         0,
                         u32::from(family),

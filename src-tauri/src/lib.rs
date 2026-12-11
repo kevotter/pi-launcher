@@ -205,7 +205,7 @@ struct Context {
     opener: Option<mpsc::SyncSender<OpenTarget>>,
     /// Refreshed only when opening the tray or clicking its startup switch.
     autostart: Arc<Mutex<autostart::Status>>,
-    /// "Stop doing work": set when a quit is requested or startup has failed.
+    /// "Stop doing work": one-way latch set only when a quit is requested.
     closed: Arc<AtomicBool>,
     /// "A quit has already been requested", so the tray cannot queue two.
     quitting: Arc<AtomicBool>,
@@ -245,6 +245,10 @@ struct Context {
     /// The remembered window was maximized, but the window was created hidden
     /// (login launch). Applied the first time it is shown.
     pending_maximize: Arc<AtomicBool>,
+    /// Whether this launch started silently (`--tray`) with the main window hidden.
+    started_hidden: bool,
+    /// Set once `build_window` has created the main window on the UI thread.
+    main_window_ready: Arc<AtomicBool>,
 }
 
 /// A message for the loading page. The heading differs between "cannot start"
@@ -257,7 +261,12 @@ struct ErrorReport {
 }
 
 impl Context {
-    fn new(state_dir: PathBuf, webview_dir: PathBuf, window: window_state::Store) -> Self {
+    fn new(
+        state_dir: PathBuf,
+        webview_dir: PathBuf,
+        window: window_state::Store,
+        started_hidden: bool,
+    ) -> Self {
         Self {
             opener: start_opener(&state_dir),
             state_dir: Arc::new(state_dir),
@@ -282,6 +291,8 @@ impl Context {
             healthy: Arc::new(AtomicBool::new(false)),
             started_at: Arc::new(Mutex::new(None)),
             pending_maximize: Arc::new(AtomicBool::new(false)),
+            started_hidden,
+            main_window_ready: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -296,19 +307,14 @@ pub fn run() {
             return;
         }
     };
-    log(&state_dir, "Launcher starting");
-    let webview_dir = util::resolve_webview_dir(&state_dir);
-    let (window_store, saved_window) = window_state::Store::open(&state_dir);
-    window_store.spawn_writer();
-    let context = Context::new(state_dir.clone(), webview_dir, window_store);
-    let setup_context = context.clone();
+    let setup_state_dir = state_dir.clone();
 
     let built = tauri::Builder::default()
         // Must be the first plugin registered.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // A silent login launch (`--tray`) must never pull the existing
             // window to the front; a normal second launch still shows it.
-            if !Options::from_args(args).hidden {
+            if !Options::from_args(args.into_iter().skip(1)).hidden {
                 show_app_window(app);
             }
         }))
@@ -316,6 +322,12 @@ pub fn run() {
         // rect in this plugin's managed state.
         .plugin(tauri_plugin_positioner::init())
         .setup(move |app| {
+            log(&setup_state_dir, "Launcher starting");
+            let webview_dir = util::resolve_webview_dir(&setup_state_dir);
+            let (window_store, saved_window) = window_state::Store::open(&setup_state_dir);
+            window_store.spawn_writer();
+            let setup_context =
+                Context::new(setup_state_dir, webview_dir, window_store, options.hidden);
             app.manage(setup_context.clone());
             log(&setup_context.state_dir, "Setup begin");
             if options.hidden {
@@ -337,6 +349,9 @@ pub fn run() {
             log(&setup_context.state_dir, "Startup thread spawned");
 
             build_window(app, &setup_context, placement, options.hidden)?;
+            setup_context
+                .main_window_ready
+                .store(true, Ordering::SeqCst);
             log(&setup_context.state_dir, "Main window created");
 
             build_tray(app)?;
@@ -1228,6 +1243,49 @@ struct Running {
     server: ServerInfo,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopAction {
+    Restart,
+    Quit(i32),
+}
+
+/// Once `quitting` is set, `request_quit_with_code` always either sends
+/// `Command::Quit(code)` and drops the sole stored sender, or has already
+/// dropped it. Drain any earlier queued `Restart` so the exit code is kept.
+fn drain_quit_code(receiver: &mpsc::Receiver<Command>) -> i32 {
+    while let Ok(command) = receiver.recv() {
+        if let Command::Quit(code) = command {
+            return code;
+        }
+    }
+    0
+}
+
+fn next_loop_action(
+    quitting: &AtomicBool,
+    receiver: &mpsc::Receiver<Command>,
+    on_restart: impl FnOnce(),
+) -> LoopAction {
+    if quitting.load(Ordering::SeqCst) {
+        return LoopAction::Quit(drain_quit_code(receiver));
+    }
+    match receiver.recv() {
+        Ok(Command::Restart) => {
+            if quitting.load(Ordering::SeqCst) {
+                return LoopAction::Quit(drain_quit_code(receiver));
+            }
+            on_restart();
+            if quitting.load(Ordering::SeqCst) {
+                LoopAction::Quit(drain_quit_code(receiver))
+            } else {
+                LoopAction::Restart
+            }
+        }
+        Ok(Command::Quit(code)) => LoopAction::Quit(code),
+        Err(_) => LoopAction::Quit(0),
+    }
+}
+
 /// Owns the backend for the life of the process.
 ///
 /// The loop exists so a failed start or an unexpected backend exit is
@@ -1237,10 +1295,12 @@ struct Running {
 /// `launcher-config.json` — including a changed backend path or port.
 fn startup(context: Context, app: AppHandle, receiver: mpsc::Receiver<Command>) {
     let state_dir = context.state_dir.as_ref().clone();
-    let mut running: Option<Running>;
-    let mut exit_code = 0;
+    let mut running: Option<Running> = None;
 
-    loop {
+    let exit_code = loop {
+        if context.quitting.load(Ordering::SeqCst) {
+            break drain_quit_code(&receiver);
+        }
         context.starting.store(true, Ordering::SeqCst);
         let mut started = None;
         let mut failure = None;
@@ -1269,39 +1329,36 @@ fn startup(context: Context, app: AppHandle, receiver: mpsc::Receiver<Command>) 
         running = started;
         update_tray_state(&app);
 
-        match receiver.recv() {
-            Ok(Command::Restart) if !context.quitting.load(Ordering::SeqCst) => {
-                // Held until the loading page is up: a watcher that already saw
-                // the old child exit must not report a crash into the middle of
-                // this teardown.
-                let _gate = lock(&context.lifecycle);
-                // Silence both watchers before stopping: the exit we are about
-                // to cause must not be reported as a crash.
-                context.generation.fetch_add(1, Ordering::SeqCst);
-                if let Some(mut current) = running.take() {
-                    stop_backend(
-                        &mut current.backend,
-                        current.port,
-                        &current.server,
-                        &state_dir,
-                    );
-                }
-                *lock(&context.server) = None;
-                *lock(&context.started_at) = None;
-                *lock(&context.last_error) = None;
-                *lock(&context.last_phase) = None;
-                context.closed.store(false, Ordering::SeqCst);
-                context.healthy.store(false, Ordering::SeqCst);
+        match next_loop_action(&context.quitting, &receiver, || {
+            // Held until the loading page is up: a watcher that already saw
+            // the old child exit must not report a crash into the middle of
+            // this teardown.
+            let _gate = lock(&context.lifecycle);
+            // Silence both watchers before stopping: the exit we are about
+            // to cause must not be reported as a crash.
+            context.generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(mut current) = running.take() {
+                stop_backend(
+                    &mut current.backend,
+                    current.port,
+                    &current.server,
+                    &state_dir,
+                );
+            }
+            *lock(&context.server) = None;
+            *lock(&context.started_at) = None;
+            *lock(&context.last_error) = None;
+            *lock(&context.last_phase) = None;
+            context.healthy.store(false, Ordering::SeqCst);
+            if !context.quitting.load(Ordering::SeqCst) {
                 log(&state_dir, "Restart requested from the tray");
                 go_to_loading_page(&app, &context, true);
             }
-            Ok(Command::Quit(code)) => {
-                exit_code = code;
-                break;
-            }
-            _ => break,
+        }) {
+            LoopAction::Restart => {}
+            LoopAction::Quit(code) => break code,
         }
-    }
+    };
 
     if let Some(mut current) = running {
         stop_backend(
@@ -1337,15 +1394,21 @@ fn launch(
         }
     };
 
-    *lock(&context.server) = Some(server.clone());
-    *lock(&context.started_at) = Some(SystemTime::now());
-    *lock(&context.last_error) = None;
-    context.healthy.store(true, Ordering::SeqCst);
-    let generation = context.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = {
+        let _gate = lock(&context.lifecycle);
+        *lock(&context.server) = Some(server.clone());
+        *lock(&context.started_at) = Some(SystemTime::now());
+        *lock(&context.last_error) = None;
+        context.healthy.store(true, Ordering::SeqCst);
+        context.generation.fetch_add(1, Ordering::SeqCst) + 1
+    };
     emit_phase(app, "workspace", port);
 
     let abort = |backend: &mut PiBackend, error: &dyn Display| {
-        context.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let _gate = lock(&context.lifecycle);
+            context.generation.fetch_add(1, Ordering::SeqCst);
+        }
         stop_backend(backend, port, &server, &state_dir);
         fatal(context, app, &state_dir, error);
     };
@@ -1481,6 +1544,43 @@ fn spawn_adopted_watcher(
     }
 }
 
+struct HealthState<'a> {
+    lifecycle: &'a Mutex<()>,
+    generation: &'a AtomicU64,
+    quitting: &'a AtomicBool,
+    healthy: &'a AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HealthUpdate {
+    Stale,
+    Unchanged,
+    Changed(bool),
+}
+
+/// Apply one liveness-probe verdict under the same `lifecycle` lock held by
+/// `Restart` and exit handlers, preventing a stale probe from overwriting a
+/// newer generation's `healthy` flag or pushing an out-of-order tray update.
+fn apply_health_verdict(
+    state: HealthState<'_>,
+    generation: u64,
+    healthy: bool,
+    on_change: impl FnOnce(bool),
+) -> HealthUpdate {
+    let _gate = lock(state.lifecycle);
+    if state.quitting.load(Ordering::SeqCst)
+        || state.generation.load(Ordering::SeqCst) != generation
+    {
+        return HealthUpdate::Stale;
+    }
+    if state.healthy.swap(healthy, Ordering::SeqCst) != healthy {
+        on_change(healthy);
+        HealthUpdate::Changed(healthy)
+    } else {
+        HealthUpdate::Unchanged
+    }
+}
+
 /// Liveness probe for "process alive, service not answering", plus exit
 /// detection when an unowned external backend closes its listening socket.
 fn spawn_health_watcher(
@@ -1521,23 +1621,30 @@ fn spawn_health_watcher(
                 } else {
                     strikes = 0;
                 }
-                // A probe can take up to its read budget, so the attempt may have
-                // been replaced while it was in flight. Reporting that verdict
-                // then paints the new instance with the old one's result.
-                if worker.generation.load(Ordering::SeqCst) != generation {
-                    return;
-                }
                 let healthy = strikes < HEALTH_STRIKES;
-                if worker.healthy.swap(healthy, Ordering::SeqCst) != healthy {
-                    log(
-                        &worker.state_dir,
-                        if healthy {
-                            "Backend answers again"
-                        } else {
-                            "Backend is running but stopped answering"
-                        },
-                    );
-                    update_tray_state(&app);
+                let update = apply_health_verdict(
+                    HealthState {
+                        lifecycle: &worker.lifecycle,
+                        generation: &worker.generation,
+                        quitting: &worker.quitting,
+                        healthy: &worker.healthy,
+                    },
+                    generation,
+                    healthy,
+                    |now_healthy| {
+                        log(
+                            &worker.state_dir,
+                            if now_healthy {
+                                "Backend answers again"
+                            } else {
+                                "Backend is running but stopped answering"
+                            },
+                        );
+                        update_tray_state(&app);
+                    },
+                );
+                if update == HealthUpdate::Stale {
+                    return;
                 }
             }
         });
@@ -1632,6 +1739,26 @@ fn backend_exited(context: &Context, app: &AppHandle, generation: u64, code: i32
     update_tray_state(app);
 }
 
+/// Decide whether `report_start_failure` needs a modal dialog because no
+/// visible main window will display the error.
+///
+/// The startup thread races `build_window`: before `main_window_ready` is
+/// set, a normal launch (`!started_hidden`) is about to show the main window
+/// (which replays `last_error` in `on_page_load`), so a dialog would
+/// duplicate it; a silent `--tray` launch (`started_hidden`) has no visible
+/// window and needs the dialog. Once the window exists, rely on its live
+/// visibility so a failed tray restart while closed to tray still notifies.
+fn should_show_startup_dialog(
+    started_hidden: bool,
+    window_ready: bool,
+    window_visible: Option<bool>,
+) -> bool {
+    if !window_ready {
+        return started_hidden;
+    }
+    !window_visible.unwrap_or(false)
+}
+
 /// A start attempt failed. The launcher stays alive so the tray can retry after
 /// the configuration is fixed; only unrecoverable failures call `fatal`.
 fn report_start_failure(context: &Context, app: &AppHandle, state_dir: &Path, error: &dyn Display) {
@@ -1666,11 +1793,14 @@ fn report_start_failure(context: &Context, app: &AppHandle, state_dir: &Path, er
     // What the box is really for is the login launch (`--tray`), where there is
     // no window at all. Off the startup thread either way: `MessageBoxW` blocks
     // its caller, and this caller is the only one that consumes Restart/Quit.
-    let window_shows_reason = app
+    let window_visible = app
         .get_webview_window("main")
-        .and_then(|window| window.is_visible().ok())
-        .unwrap_or(false);
-    if !window_shows_reason {
+        .and_then(|window| window.is_visible().ok());
+    if should_show_startup_dialog(
+        context.started_hidden,
+        context.main_window_ready.load(Ordering::SeqCst),
+        window_visible,
+    ) {
         show_startup_dialog(state_dir, report.message);
     }
 }
@@ -2019,5 +2149,191 @@ mod navigation_tests {
         assert!(!should_record_geometry(false, true, 120, 80));
         assert!(!should_record_geometry(false, false, -32_000, -32_000));
         assert!(!should_record_geometry(false, false, 100, -32_000));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn restart_then_quit_during_teardown_exits_with_code_and_preserves_closed() {
+        let quitting = AtomicBool::new(false);
+        let closed = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Command::Restart).unwrap();
+
+        let mut restart_runs = 0;
+        let action = next_loop_action(&quitting, &receiver, || {
+            restart_runs += 1;
+            quitting.store(true, Ordering::SeqCst);
+            closed.store(true, Ordering::SeqCst);
+            sender.send(Command::Quit(7)).unwrap();
+        });
+
+        assert_eq!(restart_runs, 1);
+        assert_eq!(action, LoopAction::Quit(7));
+        assert!(closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn quit_queued_after_restart_skips_restart_and_preserves_exit_code() {
+        let quitting = AtomicBool::new(true);
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Command::Restart).unwrap();
+        sender.send(Command::Quit(1)).unwrap();
+
+        let mut restart_runs = 0;
+        let action = next_loop_action(&quitting, &receiver, || {
+            restart_runs += 1;
+        });
+
+        assert_eq!(restart_runs, 0);
+        assert_eq!(action, LoopAction::Quit(1));
+    }
+
+    #[test]
+    fn quit_sent_asynchronously_while_quitting_is_waited_for_and_preserved() {
+        let quitting = AtomicBool::new(true);
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            sender.send(Command::Quit(3)).unwrap();
+        });
+
+        let action = next_loop_action(&quitting, &receiver, || {
+            panic!("restart must not run while quitting");
+        });
+
+        worker.join().unwrap();
+        assert_eq!(action, LoopAction::Quit(3));
+    }
+
+    #[test]
+    fn normal_restart_and_disconnected_channel_actions() {
+        let quitting = AtomicBool::new(false);
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Command::Restart).unwrap();
+        let mut restart_runs = 0;
+        let action = next_loop_action(&quitting, &receiver, || {
+            restart_runs += 1;
+        });
+        assert_eq!(restart_runs, 1);
+        assert_eq!(action, LoopAction::Restart);
+
+        drop(sender);
+        let disconnected = next_loop_action(&quitting, &receiver, || {
+            panic!("restart must not run on disconnect");
+        });
+        assert_eq!(disconnected, LoopAction::Quit(0));
+    }
+
+    #[test]
+    fn startup_dialog_waits_for_normal_window_build_and_shows_only_when_hidden() {
+        for (started_hidden, window_ready, window_visible, expected) in [
+            (false, false, None, false),
+            (false, false, Some(false), false),
+            (true, false, None, true),
+            (false, true, Some(true), false),
+            (true, true, Some(true), false),
+            (false, true, Some(false), true),
+            (true, true, Some(false), true),
+            (false, true, None, true),
+        ] {
+            assert_eq!(
+                should_show_startup_dialog(started_hidden, window_ready, window_visible),
+                expected,
+                "started_hidden={started_hidden}, window_ready={window_ready}, window_visible={window_visible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_health_verdict_serialized_by_lifecycle_lock_cannot_clobber_new_generation() {
+        let lifecycle = Arc::new(Mutex::new(()));
+        let generation = Arc::new(AtomicU64::new(1));
+        let quitting = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(true));
+
+        let gate = lock(&lifecycle);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker_lifecycle = Arc::clone(&lifecycle);
+        let worker_generation = Arc::clone(&generation);
+        let worker_quitting = Arc::clone(&quitting);
+        let worker_healthy = Arc::clone(&healthy);
+        let callback_called = Arc::new(AtomicBool::new(false));
+        let worker_callback = Arc::clone(&callback_called);
+
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            apply_health_verdict(
+                HealthState {
+                    lifecycle: &worker_lifecycle,
+                    generation: &worker_generation,
+                    quitting: &worker_quitting,
+                    healthy: &worker_healthy,
+                },
+                1,
+                false,
+                |_| {
+                    worker_callback.store(true, Ordering::SeqCst);
+                },
+            )
+        });
+
+        ready_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        generation.store(2, Ordering::SeqCst);
+        healthy.store(true, Ordering::SeqCst);
+        drop(gate);
+
+        let result = worker.join().unwrap();
+        assert_eq!(result, HealthUpdate::Stale);
+        assert!(!callback_called.load(Ordering::SeqCst));
+        assert!(healthy.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn health_verdict_updates_only_on_change_and_stops_when_quitting() {
+        let lifecycle = Mutex::new(());
+        let generation = AtomicU64::new(5);
+        let quitting = AtomicBool::new(false);
+        let healthy = AtomicBool::new(true);
+
+        let state = || HealthState {
+            lifecycle: &lifecycle,
+            generation: &generation,
+            quitting: &quitting,
+            healthy: &healthy,
+        };
+
+        let mut changes = Vec::new();
+        assert_eq!(
+            apply_health_verdict(state(), 5, true, |v| changes.push(v)),
+            HealthUpdate::Unchanged
+        );
+        assert!(changes.is_empty());
+
+        assert_eq!(
+            apply_health_verdict(state(), 5, false, |v| changes.push(v)),
+            HealthUpdate::Changed(false)
+        );
+        assert_eq!(changes, vec![false]);
+        assert!(!healthy.load(Ordering::SeqCst));
+
+        assert_eq!(
+            apply_health_verdict(state(), 5, true, |v| changes.push(v)),
+            HealthUpdate::Changed(true)
+        );
+        assert_eq!(changes, vec![false, true]);
+        assert!(healthy.load(Ordering::SeqCst));
+
+        quitting.store(true, Ordering::SeqCst);
+        assert_eq!(
+            apply_health_verdict(state(), 5, false, |v| changes.push(v)),
+            HealthUpdate::Stale
+        );
+        assert_eq!(changes, vec![false, true]);
+        assert!(healthy.load(Ordering::SeqCst));
     }
 }

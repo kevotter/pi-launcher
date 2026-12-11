@@ -501,9 +501,7 @@ impl PiBackend {
             file.write_all(serde_json::to_string(info)?.as_bytes())?;
             file.flush()?;
             drop(file);
-            if target.exists() {
-                fs::remove_file(&target)?;
-            }
+            // Rust's rename replaces an existing file on Windows (MoveFileEx).
             fs::rename(&temporary, &target)?;
             Ok(())
         })();
@@ -829,13 +827,20 @@ impl PiBackend {
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(reader);
                 let mut buffer = Vec::new();
-                loop {
-                    buffer.clear();
-                    match reader.read_until(b'\n', &mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
+                while let Ok((read_any, truncated)) =
+                    read_bounded_line(&mut reader, &mut buffer, MAX_OUTPUT_LINE_BYTES)
+                {
+                    if !read_any {
+                        break;
                     }
-                    let text = String::from_utf8_lossy(&buffer).trim_end().to_string();
+                    let mut text = String::from_utf8_lossy(&buffer).trim_end().to_string();
+                    if truncated {
+                        if text.is_empty() {
+                            text.push_str("[truncated]");
+                        } else {
+                            text.push_str(" ...[truncated]");
+                        }
+                    }
                     if text.is_empty() {
                         continue;
                     }
@@ -856,6 +861,48 @@ impl PiBackend {
         }
         attach(stdout, self.output_tail.clone(), self.state_dir.clone());
         attach(stderr, self.output_tail.clone(), self.state_dir.clone());
+    }
+}
+
+const MAX_OUTPUT_LINE_BYTES: usize = 8 * 1024;
+
+/// Read a single `\n`-terminated line up to `max_bytes`, draining any remaining
+/// bytes through `\n` so an un-newlined megabyte burst cannot grow memory.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<(bool, bool)> {
+    buffer.clear();
+    let mut read_any = false;
+    let mut truncated = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if chunk.is_empty() {
+            return Ok((read_any, truncated));
+        }
+        read_any = true;
+        let (take, found_newline) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !truncated {
+            let room = max_bytes.saturating_sub(buffer.len());
+            if take <= room {
+                buffer.extend_from_slice(&chunk[..take]);
+            } else {
+                buffer.extend_from_slice(&chunk[..room]);
+                truncated = true;
+            }
+        }
+        reader.consume(take);
+        if found_newline {
+            return Ok((true, truncated));
+        }
     }
 }
 
@@ -889,13 +936,23 @@ fn cleanup_owned_process(
     remove_record()
 }
 
-/// `std::fs::canonicalize` returns verbatim `\\?\C:\...` paths on Windows,
-/// whereas CIM's `ExecutablePath` is `C:\...`. Compare like with like.
+/// `std::fs::canonicalize` returns verbatim `\\?\C:\...` (or `\\?\UNC\...`)
+/// paths on Windows, whereas CIM's `ExecutablePath` uses `C:\...` or
+/// `\\server\share\...`. Compare like with like.
 fn normalize_windows_path(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy().into_owned();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest),
-        None => path,
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            PathBuf::from(format!(r"\\{}", &rest[4..]))
+        } else {
+            PathBuf::from(rest)
+        }
+    } else {
+        path
     }
 }
 
@@ -1056,11 +1113,16 @@ pub fn inspect_backend(root: &Path) -> Result<BackendSpec> {
             }
         }
         // Mirror Node's module lookup from the real backend package.
+        let package_root = package_file.parent().unwrap_or(root);
         for name in ["next", "@earendil-works/pi-coding-agent"] {
             let mut found = false;
-            let mut cursor = Some(root);
+            let mut cursor = Some(package_root);
             while let Some(directory) = cursor {
-                let manifest = directory.join("node_modules").join(name).join("package.json");
+                let mut manifest = directory.join("node_modules");
+                for segment in name.split('/') {
+                    manifest.push(segment);
+                }
+                manifest.push("package.json");
                 match fs::read_to_string(&manifest) {
                     Ok(text) => {
                         let dependency: Value = serde_json::from_str(&text)?;
@@ -1787,5 +1849,128 @@ http.createServer((req, res) => {
             "failed or non-Node output must never be cached"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_windows_path_preserves_drive_and_unc_paths() {
+        assert_eq!(
+            normalize_windows_path(PathBuf::from(r"\\?\C:\node\node.exe")),
+            PathBuf::from(r"C:\node\node.exe")
+        );
+        assert_eq!(
+            normalize_windows_path(PathBuf::from(r"\\?\UNC\server\share\node.exe")),
+            PathBuf::from(r"\\server\share\node.exe")
+        );
+        assert_eq!(
+            normalize_windows_path(PathBuf::from(r"\\?\unc\server\share\node.exe")),
+            PathBuf::from(r"\\server\share\node.exe")
+        );
+        assert_eq!(
+            normalize_windows_path(PathBuf::from(r"\\server\share\node.exe")),
+            PathBuf::from(r"\\server\share\node.exe")
+        );
+        assert_eq!(
+            normalize_windows_path(PathBuf::from(r"C:\node\node.exe")),
+            PathBuf::from(r"C:\node\node.exe")
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_caps_memory_drains_remainder_and_keeps_next_line() {
+        let mut payload = b"first\n".to_vec();
+        payload.extend_from_slice(&[b'x'; 200]);
+        payload.push(b'\n');
+        payload.extend_from_slice(b"tail");
+
+        let mut reader = BufReader::with_capacity(16, &payload[..]);
+        let mut buffer = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buffer, 32).unwrap(),
+            (true, false)
+        );
+        assert_eq!(buffer, b"first\n");
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buffer, 32).unwrap(),
+            (true, true)
+        );
+        assert_eq!(buffer.len(), 32);
+        assert!(buffer.iter().all(|&b| b == b'x'));
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buffer, 32).unwrap(),
+            (true, false)
+        );
+        assert_eq!(buffer, b"tail");
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buffer, 32).unwrap(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn inspect_backend_resolves_dependencies_from_canonical_package_root() {
+        struct Cleanup {
+            base: PathBuf,
+            link: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(&self.link);
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "pi-launcher-junction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let link = base.join("linked-backend");
+        let _cleanup = Cleanup {
+            base: base.clone(),
+            link: link.clone(),
+        };
+
+        let store_modules = base.join("store").join("node_modules");
+        let target = store_modules.join("@agegr").join("pi-web");
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::create_dir_all(target.join(".next")).unwrap();
+        fs::write(
+            target.join("package.json"),
+            r#"{"name":"@agegr/pi-web","version":"0.1.0-test"}"#,
+        )
+        .unwrap();
+        fs::write(target.join("bin").join("pi-web.js"), "").unwrap();
+        fs::write(target.join(".next").join("BUILD_ID"), "test").unwrap();
+
+        let next_dir = store_modules.join("next");
+        fs::create_dir_all(&next_dir).unwrap();
+        fs::write(next_dir.join("package.json"), r#"{"name":"next"}"#).unwrap();
+
+        let agent_dir = store_modules
+            .join("@earendil-works")
+            .join("pi-coding-agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("package.json"),
+            r#"{"name":"@earendil-works/pi-coding-agent"}"#,
+        )
+        .unwrap();
+
+        let shell = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let mut command = crate::process::hidden_command(shell);
+        command.args(["/c", "mklink", "/J"]).arg(&link).arg(&target);
+        let status = command.status().expect("create junction");
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        let spec = inspect_backend(&link).expect("must resolve dependencies from realpath");
+        assert_eq!(spec.version, "0.1.0-test");
+        assert_eq!(spec.root, link);
     }
 }

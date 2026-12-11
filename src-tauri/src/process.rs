@@ -160,6 +160,34 @@ unsafe fn image_path(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..size as usize]))
 }
 
+fn decode_unicode_string(storage: &[u64], written_bytes: usize) -> Option<String> {
+    if written_bytes < std::mem::size_of::<UnicodeString>()
+        || written_bytes > std::mem::size_of_val(storage)
+    {
+        return None;
+    }
+    // SAFETY: `storage` is `u64`-aligned and at least one `UnicodeString` header
+    // was written into it.
+    let text = unsafe { &*(storage.as_ptr() as *const UnicodeString) };
+    if text.buffer.is_null() || text.length == 0 || text.length % 2 != 0 {
+        return None;
+    }
+    let start = storage.as_ptr() as usize;
+    let end = start.checked_add(written_bytes)?;
+    let buf_addr = text.buffer as usize;
+    let byte_count = usize::from(text.length);
+    if buf_addr < start
+        || !buf_addr.is_multiple_of(std::mem::align_of::<u16>())
+        || buf_addr.checked_add(byte_count)? > end
+    {
+        return None;
+    }
+    // SAFETY: `text.buffer` is non-null, `u16`-aligned, and its entire
+    // `byte_count` span lies within `storage[..written_bytes]`.
+    let units = unsafe { std::slice::from_raw_parts(text.buffer, byte_count / 2) };
+    Some(String::from_utf16_lossy(units))
+}
+
 unsafe fn command_line(handle: HANDLE) -> Option<String> {
     let mut needed: u32 = 0;
     // First call sizes the buffer; STATUS_INFO_LENGTH_MISMATCH is expected.
@@ -170,7 +198,7 @@ unsafe fn command_line(handle: HANDLE) -> Option<String> {
         0,
         &mut needed,
     );
-    if needed == 0 {
+    if (needed as usize) < std::mem::size_of::<UnicodeString>() {
         return None;
     }
     // u64 backing keeps the 8-byte alignment UNICODE_STRING requires.
@@ -185,12 +213,7 @@ unsafe fn command_line(handle: HANDLE) -> Option<String> {
     if status < 0 {
         return None;
     }
-    let text = &*(storage.as_ptr() as *const UnicodeString);
-    if text.buffer.is_null() || text.length == 0 {
-        return None;
-    }
-    let units = std::slice::from_raw_parts(text.buffer, (text.length / 2) as usize);
-    Some(String::from_utf16_lossy(units))
+    decode_unicode_string(&storage, needed as usize)
 }
 
 /// Run a command with a hard time limit, returning its output.
@@ -265,6 +288,36 @@ pub fn output_within(mut command: Command, budget: std::time::Duration) -> Resul
     })
 }
 
+fn finish_taskkill(
+    succeeded: bool,
+    stderr: &[u8],
+    mut has_exited: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    if !succeeded {
+        // The process may have exited on its own between `inspect_process` and
+        // `taskkill` (exit code 128). Only report failure when the original
+        // identity is still running or cannot be verified.
+        match has_exited() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                return Err(err(format!(
+                    "taskkill 失败：{}",
+                    String::from_utf8_lossy(stderr).trim()
+                )));
+            }
+            Err(verify_error) => {
+                let detail = String::from_utf8_lossy(stderr).trim().to_string();
+                return Err(if detail.is_empty() {
+                    verify_error
+                } else {
+                    err(format!("taskkill 失败：{detail}（{verify_error}）"))
+                });
+            }
+        }
+    }
+    wait_for_completion(has_exited)
+}
+
 pub fn stop_process_tree(info: &ProcessInfo) -> Result<()> {
     let created = info
         .created
@@ -299,13 +352,9 @@ pub fn stop_process_tree(info: &ProcessInfo) -> Result<()> {
         },
         std::time::Duration::from_secs(5),
     )?;
-    if !output.status.success() {
-        return Err(err(format!(
-            "taskkill 失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    wait_for_completion(|| process_has_exited(info))
+    finish_taskkill(output.status.success(), &output.stderr, || {
+        process_has_exited(info)
+    })
 }
 
 /// Probe the original identity, returning `Some(exit_code)` when it has exited
@@ -640,5 +689,115 @@ mod tests {
             .expect("must drain stdout concurrently instead of timing out");
         assert!(output.status.success());
         assert!(output.stdout.len() > 200_000, "len={}", output.stdout.len());
+    }
+
+    #[test]
+    fn finish_taskkill_succeeds_when_nonzero_exit_target_already_exited() {
+        let result = finish_taskkill(false, b"ERROR: The process was not found.", || Ok(true));
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+    }
+
+    #[test]
+    fn finish_taskkill_fails_when_nonzero_exit_target_still_running() {
+        let message = finish_taskkill(false, b"ERROR: Access is denied.", || Ok(false))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("taskkill 失败"), "{message}");
+        assert!(message.contains("Access is denied"), "{message}");
+    }
+
+    #[test]
+    fn finish_taskkill_fails_closed_when_exit_verification_errors() {
+        let with_stderr = finish_taskkill(false, b"ERROR: Access is denied.", || {
+            Err(err("无法验证进程是否已退出。"))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(with_stderr.contains("Access is denied"), "{with_stderr}");
+        assert!(
+            with_stderr.contains("无法验证进程是否已退出。"),
+            "{with_stderr}"
+        );
+
+        let without_stderr =
+            finish_taskkill(false, b"   ", || Err(err("无法验证进程是否已退出。")))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            without_stderr.contains("无法验证进程是否已退出。"),
+            "{without_stderr}"
+        );
+    }
+
+    #[test]
+    fn finish_taskkill_waits_for_completion_after_success() {
+        let mut checks = 0;
+        finish_taskkill(true, b"", || {
+            checks += 1;
+            Ok(checks >= 3)
+        })
+        .unwrap();
+        assert_eq!(checks, 3);
+    }
+
+    #[test]
+    fn decode_unicode_string_validates_bounds_alignment_and_decodes_utf16() {
+        let header_size = std::mem::size_of::<UnicodeString>();
+        let sample: Vec<u16> = "node.exe --port 30141".encode_utf16().collect();
+        let payload_bytes = std::mem::size_of_val(sample.as_slice());
+        let total_bytes = header_size + payload_bytes;
+        let mut storage = vec![0u64; total_bytes.div_ceil(8)];
+        let base = storage.as_mut_ptr() as *mut u8;
+        let buf = unsafe { base.add(header_size) as *mut u16 };
+        unsafe {
+            std::ptr::copy_nonoverlapping(sample.as_ptr(), buf, sample.len());
+            *(base as *mut UnicodeString) = UnicodeString {
+                length: payload_bytes as u16,
+                maximum_length: payload_bytes as u16,
+                buffer: buf,
+            };
+        }
+
+        assert_eq!(
+            decode_unicode_string(&storage, total_bytes).as_deref(),
+            Some("node.exe --port 30141")
+        );
+        assert_eq!(decode_unicode_string(&storage, header_size - 1), None);
+        assert_eq!(decode_unicode_string(&storage, total_bytes - 2), None);
+
+        // Odd byte length must be rejected.
+        unsafe {
+            (*(base as *mut UnicodeString)).length = (payload_bytes - 1) as u16;
+        }
+        assert_eq!(decode_unicode_string(&storage, total_bytes), None);
+
+        // Misaligned buffer pointer must be rejected.
+        unsafe {
+            *(base as *mut UnicodeString) = UnicodeString {
+                length: 2,
+                maximum_length: 2,
+                buffer: base.add(header_size + 1) as *const u16,
+            };
+        }
+        assert_eq!(decode_unicode_string(&storage, total_bytes), None);
+
+        // Pointer outside `storage` must be rejected.
+        unsafe {
+            *(base as *mut UnicodeString) = UnicodeString {
+                length: 2,
+                maximum_length: 2,
+                buffer: base.add(total_bytes + 64) as *const u16,
+            };
+        }
+        assert_eq!(decode_unicode_string(&storage, total_bytes), None);
+    }
+
+    #[test]
+    fn inspect_process_reads_current_process_command_line() {
+        let info = inspect_process(std::process::id())
+            .expect("inspect current process")
+            .expect("current process exists");
+        assert!(info.executable.is_some());
+        assert!(info.command_line.as_deref().is_some_and(|s| !s.is_empty()));
     }
 }
